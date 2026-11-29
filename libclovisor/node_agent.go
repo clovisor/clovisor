@@ -349,7 +349,9 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 	// With cgroup identity only sessions, which have no cgroup, report
 	// their start and end this way.
 	api.Events = httpEvents
-	if !credential {
+	if !credential || actor {
+		// An Actor's run outlives a node agent restart (milestone 7.6),
+		// where the state directory does: a volume, on Kubernetes.
 		api.GrantsPath = d.Grants()
 	}
 	api.Transparent = opts.Transparent.Mode
@@ -976,7 +978,13 @@ func (na *NodeAgent) Run() error {
 // handleEvents processes audit events
 func (na *NodeAgent) handleEvents() {
 	defer close(na.handled)
-	// One goroutine feeds the recorder: kernel events and proxy decisions.
+	// One goroutine feeds the recorder: kernel events and proxy decisions,
+	// after the starts of the runs restored, which come before their own.
+	if na.api != nil {
+		for _, ev := range na.api.RestoredStarts() {
+			na.processEvent(ev)
+		}
+	}
 	events := na.audit.Events()
 	for {
 		select {
@@ -1310,6 +1318,10 @@ func (na *NodeAgent) Status() NodeStatus {
 	}
 	if na.resolver != nil {
 		s.Resolver = strings.Join(na.resolver.upstreams, ", ")
+	}
+	if na.sandbox != nil {
+		st := na.sandbox.Status()
+		s.Sandbox = &st
 	}
 	if na.api != nil {
 		s.ActiveRuns = na.api.ActiveRuns()

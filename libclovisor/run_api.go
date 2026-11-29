@@ -337,10 +337,12 @@ type RunAPIServer struct {
 	// connection owns yet, with when the reaper first found them empty;
 	// creators, every live run's agentctl, which may claim one.
 	restored map[string]time.Time
-	creators map[string]procIdentity
-	closing  bool
-	done     chan struct{}
-	wg       sync.WaitGroup
+	// restoredStarts are restored Actor runs' starts, for the recorder.
+	restoredStarts []AuditEvent
+	creators       map[string]procIdentity
+	closing        bool
+	done           chan struct{}
+	wg             sync.WaitGroup
 }
 
 // boundRun is a live run's effective policy.

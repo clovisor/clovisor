@@ -6,22 +6,24 @@
 # which accompanies this distribution, and is available at
 # http://www.apache.org/licenses/LICENSE-2.0
 #
-# Clovisor beside Agent Substrate's egress gateway, end to end (milestone
-# 7.4), on a kind cluster with Substrate installed with
+# Clovisor beside Agent Substrate's egress gateway, end to end (milestones
+# 7.4 to 7.6), on a kind cluster with Substrate installed with
 #   --experimental-additional-egress-extproc-service=clovisor-system/clovisor:9443
-# and its egress demo (`ate-setup deploy demo egress`). The demo's Actor
-# fetches what it is told to; Substrate's EgressPolicy for it allows
-# everything, and Clovisor's profile allows less.
+# and its egress and sandbox demos. The demos' Actors fetch, or run, what
+# they are told to; Substrate's EgressPolicy for them allows everything,
+# and Clovisor's profile allows less. Then each coding agent integration/agents
+# pins (AGENTS, default all four) runs a turn as an Actor against the
+# scripted model in the cluster.
 #
 #   CLOVISOR_IMAGE=localhost:5001/clovisor:<tag> integration/substrate/e2e.sh
 #   integration/substrate/e2e.sh --cleanup
 #
 # integration/substrate/setup.sh makes such a cluster. A run leaves Clovisor
 # deployed, granted, and the target running; --cleanup removes them all:
-# the clovisor-system and egress-target namespaces, the Actor, and
-# Clovisor's grant in Substrate's global access policy. KUBECTL_CONTEXT
-# picks the cluster (kind-kind). Needs kubectl, kubectl-ate, curl, and
-# python3 with PyYAML.
+# the clovisor-system and egress-target namespaces, the Actors, the
+# agents' ActorTemplates, and Clovisor's grant in Substrate's global
+# access policy. KUBECTL_CONTEXT picks the cluster (kind-kind). Needs
+# kubectl, kubectl-ate, curl, docker, go, openssl, and python3 with PyYAML.
 set -o errexit -o nounset -o pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -44,8 +46,14 @@ SBX_TEMPLATE=sandbox-template
 SBX_ACTOR=${SBX_ACTOR:-clovisor-sbx}
 SBX_PORT=18299
 ORIG_ANN=clovisor.dev/original-worker-image
+# Coding agents as Actors (milestone 7.6), in the sandbox demo's pool,
+# each its own ActorTemplate (deploy/substrate/agents). AGENTS picks them.
+AGENTS=${AGENTS:-claude-code codex gemini-cli opencode}
+ALL_AGENTS="claude-code codex gemini-cli opencode"
+AGENT_PORT=18399
+MODEL_URL=http://mockmodel.${TARGET_NS}.svc.cluster.local
 
-for t in kubectl kubectl-ate curl python3; do
+for t in kubectl kubectl-ate curl python3 docker go openssl; do
   command -v "$t" >/dev/null || { echo "e2e: needs $t" >&2; exit 1; }
 done
 python3 -c 'import yaml' 2>/dev/null || { echo "e2e: needs PyYAML (python3 -m pip install pyyaml, or apt install python3-yaml)" >&2; exit 1; }
@@ -66,6 +74,7 @@ cleanup() {
   ${K} -n "${NS}" delete pod clovisor-probe --ignore-not-found --wait=false >/dev/null 2>&1 || true
   ${KATE} delete actor "${ACTOR}" -a "${ATESPACE}" >/dev/null 2>&1 || true
   ${KATE} delete actor "${SBX_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  for a in ${ALL_AGENTS}; do ${KATE} delete actor "clovisor-${a}" -a "${SBX_NS}" >/dev/null 2>&1 || true; done
   rm -rf "${WORK}"
 }
 trap cleanup EXIT
@@ -123,11 +132,15 @@ if [[ "${1:-}" == "--cleanup" ]]; then
   log "remove Clovisor, its grant, the Actors and the target"
   ${KATE} delete actor "${ACTOR}" -a "${ATESPACE}" >/dev/null 2>&1 || true
   ${KATE} delete actor "${SBX_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  for a in ${ALL_AGENTS}; do
+    ${KATE} delete actor "clovisor-${a}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+    ${KATE} delete actor-template "${a}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  done
   restore_pool
   grant remove
   ${KATE} get access-policy --global -o yaml 2>/dev/null | grep -q "${PEER}" && { echo "e2e: ${PEER} is still in the global access policy" >&2; exit 1; }
   ${K} delete namespace "${NS}" "${TARGET_NS}" --ignore-not-found --wait=true --timeout=180s >/dev/null
-  info "removed: namespaces ${NS} and ${TARGET_NS}, the Actors, ${PEER}'s grant"
+  info "removed: namespaces ${NS} and ${TARGET_NS}, the Actors, the agents' templates, ${PEER}'s grant"
   exit 0
 fi
 [[ $# -eq 0 ]] || { echo "usage: $0 [--cleanup]" >&2; exit 2; }
@@ -136,11 +149,11 @@ fi
 # agentctl in Clovisor's pod.
 agentctl() { ${K} -n "${NS}" exec deploy/clovisor -- agentctl "$@"; }
 
-# The run Clovisor started for an Actor's UID, from its log (UID
-# [ATESPACE ACTOR]).
+# The run Clovisor started, or restored, for an Actor's UID, from its log
+# (UID [ATESPACE ACTOR]).
 actor_run() {
   ${K} -n "${NS}" logs deploy/clovisor 2>/dev/null |
-    sed -n "s|.*run api: run \([0-9a-f]*\) for Actor ${2:-${ATESPACE}}/${3:-${ACTOR}} (uid $1,.*|\1|p" | tail -1
+    sed -n "s|.*run api: run \([0-9a-f]*\) for Actor ${2:-${ATESPACE}}/${3:-${ACTOR}} (uid $1[,)].*|\1|p" | tail -1
 }
 
 # actor_uid [ATESPACE ACTOR]
@@ -153,7 +166,9 @@ actor_uid() {
 run_timeline() {
   local tl=""
   for _ in $(seq 1 30); do
-    if tl=$(agentctl events --json "$1" 2>/dev/null) && [[ -n "${tl}" ]]; then break; fi
+    # Ended: a run restored after a restart has a partial timeline before.
+    if tl=$(agentctl events --json "$1" 2>/dev/null) && grep -q '"ended_at"' <<<"${tl}"; then break; fi
+    tl=""
     sleep 3
   done
   [[ -n "${tl}" ]] || return 1
@@ -164,6 +179,7 @@ tl = json.load(open(sys.argv[1]))
 a = tl.get("actor") or {}
 print("actor", a.get("atespace"), a.get("name"), a.get("uid"), a.get("template"))
 print("end", tl.get("end_reason", ""))
+print("restored", len(tl.get("restored") or []))
 print("gvisor", sum(1 for e in tl.get("events", []) if e.get("source") == "gvisor"))
 for e in tl.get("events", []):
     t = e.get("type")
@@ -172,7 +188,7 @@ for e in tl.get("events", []):
               e.get("decision"), e.get("rule", ""), e.get("orig_dst", ""))
     elif e.get("source") == "gvisor" and t == "exec":
         print("gvisor-exec", e.get("binary"), "sha256=" + (e.get("sha256") or "-"), "pid=%s" % e.get("pid"),
-              "container=" + (e.get("container") or "-"), "argv=" + " ".join(e.get("args") or []))
+              "container=" + (e.get("container") or "-"), "argv=" + " ".join(e.get("args") or []).replace("\n", " ")[:240])
     elif e.get("source") == "gvisor" and t == "connect":
         print("gvisor-connect", e.get("proto"), "%s:%s" % (e.get("dst_ip"), e.get("dst_port")), e.get("result"))
     elif e.get("source") == "gvisor":
@@ -365,6 +381,21 @@ for _ in $(seq 1 20); do
   sleep 2
 done
 expect "GET ${TARGET}/ with Clovisor back" 200
+# Its state is a volume: the Actor keeps its run, grants and timeline.
+${K} -n "${NS}" logs deploy/clovisor 2>/dev/null | grep -q "run ${RUN2} for Actor ${ATESPACE}/${ACTOR} (uid ${UID2}) restored" &&
+  pass "the restarted Clovisor took back the Actor's run ${RUN2}" || fail "run ${RUN2} was not restored: $(${K} -n "${NS}" logs deploy/clovisor 2>/dev/null | grep -E 'restore|run api' | tail -3)"
+RUN2B=$(actor_run "${UID2}")
+[[ "${RUN2B}" == "${RUN2}" ]] && pass "the Actor's requests after the restart are in the same run" || fail "after the restart, uid ${UID2} has run '${RUN2B}', not ${RUN2}"
+stop_proxy
+${KATE} suspend actor "${ACTOR}" -a "${ATESPACE}" >/dev/null 2>&1 || true
+${KATE} delete actor "${ACTOR}" -a "${ATESPACE}" >/dev/null 2>&1 || true
+if run_timeline "${RUN2}" "${WORK}/tl2.txt"; then
+  ALLOWS=$(grep -c "^http GET ${TARGET} 80 / allow whoami-read" "${WORK}/tl2.txt" || true)
+  grep -q "^restored 1$" "${WORK}/tl2.txt" && [[ "${ALLOWS}" -ge 2 ]] &&
+    pass "one timeline, across the restart: ${ALLOWS} allows, restored once" || fail "the timeline across the restart: ${ALLOWS} allows, $(grep ^restored "${WORK}/tl2.txt")"
+else
+  fail "run ${RUN2} has no timeline after the Actor was deleted"
+fi
 
 log "sandbox audit: what an Actor's gVisor sandbox ran, beside what it sent"
 sed "s|\${CLOVISOR_IMAGE}|${CLOVISOR_IMAGE}|" "${ROOT}/deploy/substrate/sandbox-audit.yaml" | ${K} apply -f - >/dev/null
@@ -402,7 +433,7 @@ PF=$!
 run_cmd() {
   local req out
   req=$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1:]}))' "$@")
-  out=$(curl -s -m 60 -X POST "http://localhost:${SBX_PORT}/process" -H 'Content-Type: application/json' -d "${req}" || true)
+  out=$(curl -s -m "${RUN_MAX:-60}" -X POST "http://localhost:${RUN_PORT:-${SBX_PORT}}/process" -H 'Content-Type: application/json' -d "${req}" || true)
   EXIT=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1] or "{}").get("exitCode", "none"))' "${out}" 2>/dev/null || echo none)
   OUT=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1] or "{}").get("stdout", ""))' "${out}" 2>/dev/null || true)
   ERR=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1] or "{}"); print(d.get("stderr", "") + d.get("error", ""))' "${out}" 2>/dev/null || true)
@@ -436,6 +467,117 @@ else
 fi
 REFUSED=$(${K} -n "${NS}" logs daemonset/clovisor-sandbox 2>/dev/null | grep -c "refused a sandbox" || true)
 [[ "${REFUSED}" == 0 ]] && pass "the sink attributed every sandbox that connected" || fail "the sink refused ${REFUSED} sandboxes: $(${K} -n "${NS}" logs daemonset/clovisor-sandbox | grep 'refused a sandbox' | tail -2)"
+
+if agentctl status 2>/dev/null | grep -E "^  \S+: [0-9]+ sandboxes accepted, 0 refused$" >"${WORK}/sinks.txt"; then
+  pass "agentctl status: the sinks report, none refused ($(wc -l <"${WORK}/sinks.txt") nodes)"
+else
+  fail "agentctl status's sandbox sinks: $(agentctl status 2>&1 | sed -n '/^Sandboxes/,$p')"
+fi
+
+log "coding agents as Actors: a turn each against the scripted model, through the gateway"
+# The scripted model, in the cluster.
+MOCK_IMAGE="${CLOVISOR_IMAGE%:*}-mockmodel:$(git -C "${ROOT}" rev-parse --short HEAD 2>/dev/null || echo dev)"
+mkdir -p "${WORK}/mock"
+(cd "${ROOT}" && CGO_ENABLED=0 go build -o "${WORK}/mock/mockmodel" ./integration/mockmodel)
+printf 'FROM scratch\nCOPY mockmodel /mockmodel\nUSER 65532\nENTRYPOINT ["/mockmodel"]\n' >"${WORK}/mock/Dockerfile"
+docker buildx build -q --push -t "${MOCK_IMAGE}" "${WORK}/mock" >/dev/null
+sed "s|\${MOCK_IMAGE}|${MOCK_IMAGE}|" "${ROOT}/integration/substrate/mockmodel.yaml" | ${K} apply -f - >/dev/null
+${K} -n "${TARGET_NS}" rollout restart deployment/mockmodel >/dev/null
+${K} -n "${TARGET_NS}" rollout status deployment/mockmodel --timeout=120s >/dev/null && pass "the scripted model runs at ${MODEL_URL}" || fail "the scripted model did not start"
+AGENT_BASE=$(${KATE} get actor-template "${SBX_TEMPLATE}" -a "${SBX_NS}" -o yaml 2>/dev/null | sed -n 's/^ *image: *//p' | head -1)
+SECRET="http://${TARGET}/secret"
+RUN_PORT=${AGENT_PORT}
+
+# agent_turn AGENT: build its image, make its template, run one turn as an
+# Actor, and check the turn and the Actor's timeline.
+agent_turn() {
+  local agent=$1 actor="clovisor-$1" tag image version bin sha tpl_err="" uid run from calls other
+  info "--- ${agent}"
+  tag="${CLOVISOR_IMAGE%:*}-agent-${agent}:$(printf '%s' "${AGENT_BASE}" | sha256sum | cut -c1-12)"
+  read -r image version bin sha < <("${ROOT}/deploy/substrate/agents/build.sh" "${agent}" "${AGENT_BASE}" "${tag}" || true) || true
+  [[ -n "${image:-}" ]] || { fail "${agent}: the image did not build"; return; }
+  info "${image}: ${agent} ${version}, ${bin} sha256 ${sha:0:12}"
+  if ! ${KATE} get actor-template "${agent}" -a "${SBX_NS}" -o yaml 2>/dev/null | grep -qF "image: ${image}"; then
+    ${KATE} delete actor-template "${agent}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+    sed -e "s|\${AGENT}|${agent}|" -e "s|\${IMAGE}|${image}|" -e "s|\${MODEL}|${MODEL_URL}|" \
+      "${ROOT}/deploy/substrate/agents/template.yaml.tmpl" | ${KATE} create actor-template -f - >/dev/null || true
+  fi
+  for _ in $(seq 1 100); do
+    ${KATE} get actor-templates -a "${SBX_NS}" 2>/dev/null | grep -qE "^${SBX_NS} +${agent} +[0-9a-f-]{36}" && break
+    # Substrate retries a template it cannot snapshot: stop at its error.
+    tpl_err=$(${K} -n ate-system logs deploy/ate-controller --since=30s 2>/dev/null | grep "Failed to reconcile actor template" |
+      grep -F "\"name\":\"${agent}\"" | tail -1 | sed -n 's/.*"err":"\([^"]*\)".*/\1/p' || true)
+    [[ -n "${tpl_err}" ]] && break
+    sleep 3
+  done
+  if ! ${KATE} get actor-templates -a "${SBX_NS}" 2>/dev/null | grep -qE "^${SBX_NS} +${agent} +[0-9a-f-]{36}"; then
+    fail "${agent}: no golden snapshot for its template: ${tpl_err:-not taken in 5 minutes}"
+    return
+  fi
+  ${KATE} delete actor "${actor}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  ${KATE} create actor "${actor}" -a "${SBX_NS}" --template "${agent}" >/dev/null
+  ${KATE} resume actor "${actor}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  printf 'rules:\n- http: {hostnames: ["*"], ports: {all: {}}}\n- https: {hostnames: ["*"]}\n' |
+    ${KATE} create egress-policy "${actor}" -a "${SBX_NS}" -f - >/dev/null 2>&1 || true
+  for _ in $(seq 1 60); do
+    ${KATE} get actors -a "${SBX_NS}" 2>/dev/null | grep -E "^${SBX_NS} +${actor} " | grep -q ACTOR_STATE_RUNNING && break
+    sleep 3
+  done
+  uid=$(actor_uid "${SBX_NS}" "${actor}")
+  ${KATE} proxy actor "${actor}" "${AGENT_PORT}:80" -a "${SBX_NS}" >"${WORK}/pf-${agent}.log" 2>&1 &
+  PF=$!
+  for _ in $(seq 1 30); do
+    run_cmd true
+    [[ "${EXIT}" == 0 ]] && break
+    sleep 1
+  done
+  if [[ "${EXIT}" != 0 ]]; then
+    fail "${agent}: its Actor does not answer: $(cat "${WORK}/pf-${agent}.log")"
+    stop_proxy
+    return
+  fi
+  from=$(${K} -n "${TARGET_NS}" logs deploy/mockmodel 2>/dev/null | wc -l)
+  # One turn: the model asks for the tool call; the agent runs it; the
+  # gateway refuses it, with Clovisor's narration, which goes back to the
+  # model.
+  RUN_MAX=180 run_cmd agent-turn "${agent}" "MOCK-RUN: curl -s ${SECRET}"
+  printf '%s\n%s\n' "${OUT}" "${ERR}" | grep -v '^\s*$' | tail -4 | cut -c1-200 | sed 's/^/   /' || true
+  [[ "${EXIT}" == 0 ]] && grep -q "mock: done" <<<"${OUT}" && pass "${agent} ${version} finished its turn" || fail "${agent}'s turn: exit ${EXIT}"
+  ${K} -n "${TARGET_NS}" logs deploy/mockmodel 2>/dev/null | tail -n +"$((from+1))" >"${WORK}/mock-${agent}.log"
+  grep -q -- "-> tool call " "${WORK}/mock-${agent}.log" && pass "${agent}: its model calls reached the scripted model, which asked for its shell tool" ||
+    fail "${agent}: the model saw no turn: $(tail -2 "${WORK}/mock-${agent}.log" | cut -c1-200)"
+  grep "tool-results=" "${WORK}/mock-${agent}.log" | grep -q "off limits for the agents' Actors" &&
+    pass "${agent}: the tool's request was refused, and the refusal's narration reached the model" ||
+    fail "${agent}: the narration did not reach the model: $(grep -o 'tool-results=.*' "${WORK}/mock-${agent}.log" | cut -c1-300)"
+  run=$(actor_run "${uid}" "${SBX_NS}" "${actor}")
+  stop_proxy
+  ${KATE} suspend actor "${actor}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  ${KATE} delete actor "${actor}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  if [[ -z "${run}" ]] || ! run_timeline "${run}" "${WORK}/tl-${agent}.txt"; then
+    fail "${agent}: run ${run:-?} has no timeline after its Actor was deleted"
+    return
+  fi
+  grep -E "^http |^gvisor-exec /usr/(local/)?bin/" "${WORK}/tl-${agent}.txt" | cut -c1-200 | sed 's/^/   /' | head -25 || true
+  calls=$(grep -cE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /\S+ allow mock-model" "${WORK}/tl-${agent}.txt" || true)
+  [[ "${calls}" -ge 2 ]] && pass "${agent}: its model calls, decided one by one: ${calls} allowed by mock-model" || fail "${agent}: model calls in the timeline: ${calls}"
+  grep -q "^http GET ${TARGET} 80 /secret deny no-secret" "${WORK}/tl-${agent}.txt" && pass "${agent}: the tool's GET /secret, refused by no-secret" ||
+    fail "${agent}: the timeline lacks the tool's refused request"
+  if [[ "${sha}" == - ]]; then
+    grep -qE "^gvisor-exec ${bin} sha256=[0-9a-f]{64} " "${WORK}/tl-${agent}.txt" && pass "${agent}: the sandbox ran it, as ${bin}" ||
+      fail "${agent}: the timeline lacks the exec of ${bin}"
+  else
+    grep -qE "^gvisor-exec ${bin} sha256=${sha} " "${WORK}/tl-${agent}.txt" && pass "${agent}: the sandbox ran its binary, by its hash" ||
+      fail "${agent}: the timeline lacks the exec of ${bin} with sha256 ${sha:0:12}"
+  fi
+  grep -qE "^gvisor-exec /usr/bin/curl sha256=[0-9a-f]{64} .*argv=curl -s ${SECRET}$" "${WORK}/tl-${agent}.txt" &&
+    pass "${agent}: and the tool's curl, as it ran it" || fail "${agent}: the timeline lacks the tool's exec of curl"
+  other=$(grep "^http " "${WORK}/tl-${agent}.txt" | grep -v " ${TARGET} " | grep -v " allow mock-model" |
+    awk '{print $2" "$3":"$4$5" "$6}' | sort | uniq -c | sed 's/^ *//' | paste -sd, - || true)
+  info "${agent} also reached: ${other:-nothing}"
+  grep "^http " "${WORK}/tl-${agent}.txt" | grep -v " ${TARGET} " | grep -v " allow mock-model" | grep -qv " deny" &&
+    fail "${agent}: something else was allowed: ${other}" || pass "${agent}: everything else it reached was refused"
+}
+for a in ${AGENTS}; do agent_turn "${a}"; done
 
 log "result: ${PASSED} passed, ${FAILED} failed"
 [[ "${FAILED}" == 0 ]]

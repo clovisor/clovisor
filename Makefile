@@ -144,8 +144,7 @@ substrate-image:
 	mkdir -p dist/substrate dist/tmp
 	for c in node-agent agentctl sandbox-sink; do GOTMPDIR=$(CURDIR)/dist/tmp CGO_ENABLED=0 GOOS=linux GOARCH=$(PKG_ARCH) \
 		$(GO) build -trimpath -o dist/substrate/$$c ./cmd/$$c || exit 1; done
-	$(DOCKER) build -f deploy/substrate/Dockerfile -t $(CLOVISOR_IMAGE) dist/substrate
-	$(DOCKER) push $(CLOVISOR_IMAGE)
+	$(DOCKER) buildx build --push -f deploy/substrate/Dockerfile -t $(CLOVISOR_IMAGE) dist/substrate
 
 substrate-e2e: substrate-image
 	CLOVISOR_IMAGE=$(CLOVISOR_IMAGE) integration/substrate/e2e.sh

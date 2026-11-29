@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -268,6 +269,9 @@ func TestSandboxSink(t *testing.T) {
 	if sink.Accepted.Load() != 1 || sink.Refused.Load() != 1 {
 		t.Errorf("accepted %d, refused %d", sink.Accepted.Load(), sink.Refused.Load())
 	}
+	if st := sink.Stats(); st.Refused != 1 || st.LastRefusal == "" || st.LastRefusalAt.IsZero() {
+		t.Errorf("stats: %+v", st)
+	}
 }
 
 // From sink to timeline: a forwarder posts over TLS to the receiver,
@@ -326,13 +330,33 @@ func TestSandboxReceiver(t *testing.T) {
 	}
 
 	// Another workload's certificate is refused.
-	if err := forwarder("other", "spiffe://cluster.local/ns/team/sa/default").post(context.Background(), sample); err == nil {
+	if err := forwarder("other", "spiffe://cluster.local/ns/team/sa/default").post(context.Background(), sample, nil); err == nil {
 		t.Error("a forwarder with another workload's certificate was admitted")
 	}
 	fw := forwarder("sink", SandboxSinkPeer)
+	refusedAt := time.Now().UTC().Truncate(time.Second)
+	var stats atomic.Value
+	stats.Store(SinkStats{Accepted: 2})
+	fw.Stats = func() SinkStats { return stats.Load().(SinkStats) }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go fw.Run(ctx)
+	// With nothing to send, the sink's counters arrive as a heartbeat;
+	// as they change, with the next batch.
+	sinkSeen := func(want uint64) SinkReport {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if st := rcv.Status(); len(st.Sinks) == 1 && st.Sinks[0].Refused == want {
+				return st.Sinks[0]
+			}
+		}
+		t.Fatalf("sink status: %+v, want %d refused", rcv.Status(), want)
+		return SinkReport{}
+	}
+	if k := sinkSeen(0); k.Node != "node-1" || k.Accepted != 2 {
+		t.Errorf("heartbeat: %+v", k)
+	}
+	stats.Store(SinkStats{Accepted: 2, Refused: 1, LastRefusal: "runsc's -root /x is not an Actor's", LastRefusalAt: refusedAt})
 	for _, e := range sample {
 		fw.Send(e)
 	}
@@ -341,6 +365,12 @@ func TestSandboxReceiver(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for fw.Sent.Load() < uint64(len(sample)+1) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
+	}
+	if k := sinkSeen(1); !k.LastRefusalAt.Equal(refusedAt) || !strings.Contains(k.LastRefusal, "not an Actor's") {
+		t.Errorf("refusal reported: %+v", k)
+	}
+	if st := rcv.Status(); st.Events != uint64(len(sample)) {
+		t.Errorf("status: %d events recorded, want %d", st.Events, len(sample))
 	}
 	if rcv.Unattributed.Load() != 1 {
 		t.Errorf("unattributed: %d, want 1", rcv.Unattributed.Load())

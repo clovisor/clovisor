@@ -42,6 +42,19 @@ spec:
     port: 9444
     targetPort: sandbox
 ---
+# Clovisor's state: the grants of live runs and every run's timeline.
+# The cluster's default StorageClass; ReadWriteOnce, with one replica.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: clovisor-state
+  namespace: clovisor-system
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -50,7 +63,7 @@ metadata:
   labels:
     app: clovisor
 spec:
-  # One: runs and their timelines are this pod's.
+  # One: runs are this pod's, and its state volume is ReadWriteOnce.
   replicas: 1
   strategy:
     type: Recreate
@@ -116,9 +129,11 @@ spec:
           name: clovisor-policy
       - name: runtime
         emptyDir: {}
-      # Timelines. An emptyDir for the demo; a PersistentVolume to keep them.
+      # Timelines and the grants file: on a volume, an Actor's run outlives
+      # a restart of this pod (its timeline continues, its grants are kept).
       - name: state
-        emptyDir: {}
+        persistentVolumeClaim:
+          claimName: clovisor-state
       - name: servicedns
         projected:
           sources:

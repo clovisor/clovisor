@@ -1,0 +1,28 @@
+# What a coding agent as an Actor gets from Clovisor (milestone 7.6;
+# deploy/substrate/agents), beside the allow-everything EgressPolicy the
+# test gives it in Substrate: its model (the test's scripted one, by each
+# agent's API), one service its tool may read, and nothing else. What it
+# reaches besides is refused, with the reason in its run.
+kind: AgentProfile
+metadata: { name: agents-demo }
+spec:
+  mode: enforce
+  egress:
+    default: deny
+    rules:
+      - name: mock-model
+        to: { fqdn: ["mockmodel.egress-target.svc.cluster.local"], ports: [80] }
+        http:
+          methods: [POST]
+          # Anthropic Messages, OpenAI Responses and Chat Completions, Gemini.
+          paths: ["/v1/messages*", "/v1/responses*", "/v1/chat/completions*", "/v1beta/models/*"]
+        action: allow
+      - name: whoami-read
+        to: { fqdn: ["whoami.egress-target.svc.cluster.local"], ports: [80] }
+        http: { methods: [GET], paths: ["/", "/allowed"] }
+        action: allow
+      - name: no-secret
+        to: { fqdn: ["whoami.egress-target.svc.cluster.local"], ports: [80] }
+        http: { paths: ["/secret"] }
+        action: deny
+        message: "The secret endpoint is off limits for the agents' Actors."

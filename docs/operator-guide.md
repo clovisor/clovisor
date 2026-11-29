@@ -22,6 +22,7 @@ guide covers deploying and operating it. The design and its reasoning are in
 - [14. Security notes and limits](#14-security-notes-and-limits)
 - [15. Troubleshooting](#15-troubleshooting)
 - [16. Testing a deployment](#16-testing-a-deployment)
+- [17. Kubernetes with Agent Substrate](#17-kubernetes-with-agent-substrate)
 
 ## 1. What you are deploying
 
@@ -171,8 +172,13 @@ bin/node-agent -identity actor \
 - **What it is not.** There is no kernel part: no cgroup, exec, DNS or
   connect audit. Runs come only from Actors, so `agentctl run`, `call`
   and `session` are refused. The MCP gateway and transparent mode are
-  not available. Actor runs do not survive a node agent restart: an
-  Actor's next request starts a new run.
+  not available.
+- **Across a restart.** Actor runs are in the grants file
+  (`<state-dir>/grants.json`), with their profiles, as runs with cgroup
+  identity are (Restarting, below). A node agent that starts with the same state directory takes
+  them back: an Actor's run, grants and timeline continue, with a `gap`
+  where the node agent was down, and `restored` in the timeline. Actors
+  deleted meanwhile have their runs ended at once.
 - **Where it sits.** This is Clovisor's own mTLS listener, for Actors
   sent to it directly. In an Agent Substrate cluster, the egress gateway
   is Substrate's, and Clovisor sits beside it (Substrate identity, next).
@@ -255,12 +261,12 @@ How it works:
   Clovisor down, Actors' requests are refused (`500`) until it is back,
   including the first moments after a restart, until the gateway has
   reconnected to the new pod.
-  Run one replica (`strategy: Recreate`): runs are the pod's, and do not
-  survive its restart. After a restart, an Actor's next request starts a
-  new run.
-- **Timelines** are written when a run ends, under
-  `/var/lib/clovisor/agent/runs` in the pod, which is an emptyDir in the
-  example; mount a volume there to keep them. Read them with
+  Run one replica (`strategy: Recreate`): runs are the pod's.
+- **State** is a volume: the example claims `clovisor-state`, 1 GiB, on
+  the cluster's default StorageClass, mounted at `/var/lib/clovisor`.
+  It holds the grants of live runs and every run's timeline, under
+  `agent/runs`. Across a pod restart, an Actor's run continues (§17).
+  Read timelines with
   `kubectl -n clovisor-system exec deploy/clovisor -- agentctl events`.
   `agentctl status` shows the live runs.
 - **Policy** is the ConfigMap, mounted read-only. Clovisor trusts a
@@ -335,6 +341,11 @@ What to know:
 - **What is not covered:** exits, file access and other syscalls (the
   session asks only for exec, socket and connect); micro-VM sandboxes;
   and pools on Substrate's own image.
+- **Refusals are in Clovisor's status.** Each sink sends its counters
+  with its batches, and every 15 seconds when it has none: sandboxes
+  accepted, sandboxes refused, and why the last refusal was made.
+  `agentctl status` in Clovisor's pod lists each node's sink, and one not
+  heard from in 45 seconds as silent. Clovisor logs each new refusal.
 - **Before removing the sink,** put opted-in pools back on Substrate's
   image (`make substrate-clean` does).
 
@@ -375,7 +386,8 @@ Signals: `SIGHUP` reloads the policy directory (a bad edit is rejected and the
 policy in force stays); `SIGINT`/`SIGTERM` stop the agent, leaving live runs
 running. With credential identity run secrets live only in the node agent's
 memory: after a restart, live runs' requests are refused and their timelines
-stay partial, so restart between runs.
+stay partial, so restart between runs. Actor runs, which have no secret,
+are restored like runs with cgroup identity (Actor identity, above).
 
 **Restarting with cgroup identity.** Runs going across a node agent restart
 keep what they were granted:
@@ -889,7 +901,9 @@ harness's own proxy setting, or use a sandbox that forces the route.
 These agents are tested under Clovisor, in transparent enforce and in
 explicit mode with credential identity, at the versions
 `integration/agents` pins. In both modes each finished its turn, and its
-model calls and its tools' requests were decided one by one.
+model calls and its tools' requests were decided one by one. All four
+are also tested as Agent Substrate Actors, beside Substrate's gateway
+(§17 Agents as Actors).
 
 | Agent (tested) | Runtime, TLS | Trusts the node CA | Proxy, with the run's credential | TLS plaintext (§11) |
 |---|---|---|---|---|
@@ -1742,9 +1756,15 @@ make substrate-delete    # delete the cluster and its registry
 - If your user is not in the `docker` group, put a `docker` on `PATH`
   that runs `sudo docker`. Substrate's installer calls `docker` itself.
 - `substrate-e2e` (`integration/substrate/e2e.sh`) needs kubectl,
-  `kubectl-ate` on `PATH`, curl, and Python 3 with PyYAML. It deploys
-  Clovisor, grants it viewer, and has a demo Actor, which Substrate lets
-  reach anything, fetch URLs.
+  `kubectl-ate` on `PATH`, curl, Docker with buildx, Go, openssl, and
+  Python 3 with PyYAML. It deploys Clovisor, grants it viewer, and has a
+  demo Actor, which Substrate lets reach anything, fetch URLs. It builds
+  and pushes images of its own: the sandbox pool's derived worker, the
+  scripted model, and an Actor image per coding agent (`AGENTS`, default
+  all four; 80 to 180 MB each, compressed). The agents' packages are
+  cached in `~/.cache/clovisor/agents`. The agent images leave about
+  their size in Docker's build cache: with little disk, run
+  `docker builder prune` after.
 - A run leaves Clovisor deployed, its grant, and the target, for
   inspection. `substrate-clean` removes the namespaces `clovisor-system`
   and `egress-target`, the Actor, and Clovisor's grant in Substrate's
@@ -1762,7 +1782,9 @@ It checks:
   refused at the handshake;
 - an Actor created again under the same name gets a new run; with
   Clovisor scaled to zero, requests are refused, and pass again once it
-  is back;
+  is back. The new pod takes the Actor's run back, its requests are in
+  the same run, and its one timeline holds the decisions from before and
+  after, marked restored;
 - the sandbox audit, on Substrate's sandbox demo:
   - the sink runs on every node, and the demo's pool rolls onto a worker
     image derived from its own;
@@ -1771,10 +1793,26 @@ It checks:
   - its timeline holds the exec (binary, argv, SHA-256), the connect from
     inside the sandbox, and the gateway's decisions. No events are lost,
     and the sink refuses no sandbox;
-  - an Actor of a pool on Substrate's own image sends no sandbox events.
+  - an Actor of a pool on Substrate's own image sends no sandbox events;
+  - `agentctl status` lists each node's sink, none refusing;
+- each coding agent as an Actor (§17 Agents as Actors), in the sandbox
+  pool, with the scripted model in the cluster:
+  - its ActorTemplate gets its golden snapshot, and the Actor starts;
+  - one turn, its prompt `MOCK-RUN: curl -s …/secret`, finishes. The
+    model asked for its shell tool, the tool's request was refused, and
+    the refusal's narration reached the model;
+  - its timeline holds its model calls, each allowed by `mock-model`;
+    the tool's refused GET; the sandbox's exec of the agent, by the
+    SHA-256 of the binary built into the image (Gemini CLI: Alpine's
+    `node`); and the tool's `curl`, with its argv;
+  - anything else it reached was refused.
 
 `substrate-clean` also puts the sandbox pool back on Substrate's image,
-before the sink goes.
+before the sink goes, and deletes the agents' ActorTemplates.
+
+In CI, `.github/workflows/substrate.yml` runs `substrate-setup` then
+`substrate-e2e` on GitHub's x86_64 runner, weekly and by hand, as
+Substrate runs its own kind e2e there.
 
 The integration tests are self-contained once their images are built.
 Credential identity needs no privileges. They start three containers:
@@ -1918,3 +1956,167 @@ ignore the proxy, it checks:
   reported both restored, and `agentctl run` reported the exit code;
 - fail closed: a run already going when the node agent stops gets `EPERM`
   on its next connect and no answer to its next lookup.
+
+## 17. Kubernetes with Agent Substrate
+
+On Kubernetes, Clovisor runs with Agent Substrate (milestones 7.4 to 7.6):
+Substrate runs the agents as Actors, in gVisor sandboxes on its Workers,
+and enforces their egress at its gateway. Clovisor sits beside the
+gateway, deciding each request Substrate allowed by the Actor's profile,
+and keeps each Actor's run and timeline. §4 explains each piece; this
+section is how to run them.
+
+| Piece | Manifest | Runs as | Needs |
+|---|---|---|---|
+| Clovisor | `deploy/substrate/clovisor.yaml`: Deployment (1 replica, `Recreate`), Service (9443 gateway, 9444 sinks), PVC `clovisor-state` | uid 65532, no capabilities, read-only root | the gateway hook; a viewer grant in Substrate; the namespace label `ate.dev/api-access: "true"` |
+| Sandbox sinks (optional) | `deploy/substrate/sandbox-audit.yaml`: DaemonSet on every node | root, no capabilities, `hostPID` | a derived worker image per audited pool |
+| Policy | ConfigMap `clovisor-policy` from a directory of profiles and ceilings | read-only mount | |
+
+### Installing
+
+1. Install Substrate with the hook and the patch (§4, Beside Substrate's
+   egress gateway). For a kind cluster, `make substrate-setup` does this
+   at the commit Clovisor is tested with.
+2. Build and push the image (`make substrate-image`, to
+   `SUBSTRATE_REGISTRY`).
+3. Create the namespace, the policy ConfigMap, and apply
+   `clovisor.yaml` with the image filled in. Wait for the rollout: the
+   pod is ready once its run API answers (`agentctl status`).
+4. Grant Clovisor `viewer` in Substrate's global access policy.
+5. For the sandbox audit: apply `sandbox-audit.yaml`, wait for the
+   DaemonSet, then move each pool to be audited onto its derived worker
+   image (`deploy/substrate/worker/build.sh`). In that order: an audited
+   pool's sandboxes do not start without the sink.
+
+`integration/substrate/e2e.sh` does steps 2 to 5 on kind, and is the
+reference for each command.
+
+### Policy
+
+Profiles and ceilings are the same documents as on a node (§6). Actors
+are selected by `appliesTo: { atespace: … }` or
+`{ atespace: …, actorTemplate: … }`. An Actor asks for nothing: its
+ceiling's `default` is its profile. An Actor no ceiling covers is
+recorded, not enforced. To change policy, update the ConfigMap, then
+restart the Deployment:
+
+```sh
+kubectl -n clovisor-system create configmap clovisor-policy --from-file=policy/ \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n clovisor-system rollout restart deployment/clovisor
+```
+
+Check a policy before applying it: `agentctl explain policy/*.yaml`
+prints each rule's enforcement point. Beside the gateway, Clovisor sees
+request headers only. A rule that needs a body (content rules, model
+lists, budgets), or a response (remote MCP), refuses the requests it
+covers, as does an ask rule. Write host, port, method and path rules.
+
+### Restarts and upgrades
+
+A restart, or an upgrade, does not end Actors' runs. On the state
+volume, the new pod takes back each live run, with the grants it had,
+and its timeline continues, marked `restored`, with a `gap` for the
+time Clovisor was down. Runs of Actors deleted meanwhile end when the
+pod starts. While no pod is ready, Actors' requests are refused (`500`
+at the gateway), and their first requests after it is ready can be too,
+until the gateway reconnects. Restart when a short refusal is
+acceptable.
+
+A restored run keeps the profile version it was bound to, even if the
+policy changed meanwhile. To move an Actor onto a new profile, delete it
+and create it again, or clamp its run (`agentctl clamp`).
+
+The state volume is `ReadWriteOnce` and the Deployment `Recreate`, with
+one replica: an Actor's requests can reach any replica, and runs are not
+shared between pods.
+
+### Monitoring
+
+In the pod, `agentctl` reads the node agent's state:
+
+```sh
+kubectl -n clovisor-system exec deploy/clovisor -- agentctl status
+kubectl -n clovisor-system exec deploy/clovisor -- agentctl events          # recent runs
+kubectl -n clovisor-system exec deploy/clovisor -- agentctl events <run>    # one timeline
+```
+
+- `agentctl status`: active runs, what was restored at start, and, with
+  the sandbox audit, each node's sink: sandboxes accepted and refused,
+  why the last was refused, and sinks gone silent.
+- The pod's log names each Actor's run as it starts
+  (`run api: run <id> for Actor <atespace>/<name> (uid …)`), as it is
+  restored, and as it ends, with the reason.
+- Refusals are narrated to the Actor: a `403` whose body and
+  `x-clovisor-denial` header carry the rule's `message`.
+- A sink that refuses sandboxes stops Actors of its pools from starting
+  or resuming on its node: watch the refused count.
+
+### Agents as Actors
+
+The four coding agents §7 lists are tested as Actors (§16).
+`deploy/substrate/agents/build.sh AGENT BASE OUT` builds an Actor image
+from Substrate's sandbox demo image (Alpine, with its process server),
+with bash, curl, and the agent at the version `integration/agents` pins,
+its package checked against the lockfile's integrity hash.
+`template.yaml.tmpl` is its ActorTemplate, and `turn.sh` (in the image as
+`agent-turn`) runs one turn with the agent's config pointed at the
+model. Each ran one turn against the scripted model: its model calls
+decided one by one, its tool's request refused with the rule's
+narration, which reached the model, and the turn finished. In the same
+timeline, the sandbox audit recorded the agent's exec, by its binary's
+SHA-256, and the tool's `curl`.
+
+| Agent (tested as an Actor) | In the image | Its model API, as Clovisor saw it | Reached besides, refused |
+|---|---|---|---|
+| Claude Code 2.1.332 | its musl build; bash | `POST /v1/messages` | `api.anthropic.com` (`/api/eval/…`, `/api/directory/server-urls`, `/api/event_logging/v2/batch`); `HEAD /api/hello` on its base URL |
+| Codex 0.172.0 | its musl binaries and `rg`, not its voice helper | `POST /v1/responses` | `api.github.com` (`/repos/openai/plugins`), `chatgpt.com` (`/backend-api/plugins/export/curated`), `ab.chatgpt.com` (`/otlp/v1/metrics`) |
+| Gemini CLI 0.71.1 | its bundle; Alpine's `nodejs` (v24) | `POST /v1beta/models/<model>:streamGenerateContent` | `play.googleapis.com` (`/log`) |
+| OpenCode 1.19.6 | its musl build; Alpine's `libstdc++` and `libgcc` | `POST /v1/chat/completions` | `models.opencode.ai` (`/api.json`), `registry.npmjs.org` (a plugin package) |
+
+Each trusted the gateway's CA, so all of that was terminated and refused
+by path, with each turn unaffected. A profile's model rule has to name
+the agent's API path.
+
+What an agent image needs, from these tests:
+- **bash.** Claude Code's Bash tool refuses Alpine's `sh` ("No suitable
+  shell found"), and the turn still finishes, with that as the tool's
+  result. Set `SHELL=/bin/bash`.
+- **Trust in the gateway's CA**, for the TLS Substrate terminates: mount
+  the `egress-mitm.ate.dev` and `system-roots.ate.dev` trust bundles
+  (a `systemInfo` volume) and point `NODE_EXTRA_CA_CERTS` and
+  `SSL_CERT_FILE` at them. Without it, terminated hosts fail the agent's
+  TLS check.
+- **Substrate's rules decide what Clovisor sees.** A `tls_passthrough`
+  rule, which Substrate's own Claude Code demo uses for
+  `api.anthropic.com`, never reaches Clovisor. For Clovisor to decide
+  model calls, make the model's rule `https` (terminated) or `http`.
+- **Memory.** One turn of each fits 1 GiB, as the sandbox demo's template
+  asks. The pool's Workers had no room for 2 GiB, and Substrate refused
+  to snapshot such a template ("the actor is larger than every eligible
+  worker").
+
+What their sandboxes run, as the audit records it:
+- **Claude Code** runs one Bash call as four execs: `bash -c env`, a
+  login shell that writes a shell snapshot, the sourced snapshot with
+  `eval '<command>'`, then the command. The snapshot runs `rg`, `find`
+  and `grep` as Claude Code's own binary (`exec -a rg …/claude`).
+- **Codex** runs each tool command through itself
+  (`/proc/self/exe --codex-run-as-process-setup …`), as on a node, and
+  `getconf LONG_BIT` at start.
+- **Gemini CLI** is an exec of `node` running its bundle: the hash names
+  Node, not the agent.
+- **OpenCode** is its one binary, and the command.
+
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` quiets Claude Code, as on a
+node (§7 Coding agents).
+
+### Removing
+
+Put audited pools back on Substrate's worker image first, then remove the
+sinks, Clovisor, its grant, and the hook (reinstall Substrate without
+`--experimental-additional-egress-extproc-service`). Without the hook's
+target, the gateway refuses every request it would have sent Clovisor.
+`make substrate-clean` removes what the e2e left, in that order. The
+state volume is deleted with the namespace, and the timelines on it with
+it: copy them out first if they are records you keep.

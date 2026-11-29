@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +50,17 @@ type SandboxSink struct {
 	fd       int
 	Accepted atomic.Uint64
 	Refused  atomic.Uint64
+
+	mu            sync.Mutex
+	lastRefusal   string
+	lastRefusalAt time.Time
+}
+
+// Stats are the sink's counters, for the central Clovisor's status.
+func (s *SandboxSink) Stats() SinkStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SinkStats{Accepted: s.Accepted.Load(), Refused: s.Refused.Load(), LastRefusal: s.lastRefusal, LastRefusalAt: s.lastRefusalAt}
 }
 
 // Listen writes the trace session and listens on the socket.
@@ -105,7 +117,10 @@ func (s *SandboxSink) Serve() error {
 		if err != nil {
 			// The sandbox does not start: what it ran could not be
 			// told apart from another Actor's.
+			s.mu.Lock()
 			s.Refused.Add(1)
+			s.lastRefusal, s.lastRefusalAt = err.Error(), time.Now().UTC().Truncate(time.Second)
+			s.mu.Unlock()
 			log.Printf("sandbox sink: refused a sandbox: %v", err)
 			unix.Close(c)
 			continue

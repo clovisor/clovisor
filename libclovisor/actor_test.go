@@ -491,3 +491,163 @@ func actorSet(t *testing.T, docs ...string) *policy.Set {
 	}
 	return set
 }
+
+// An Actor's run outlives the node agent (milestone 7.6): a new one with
+// the same state directory gives the Actor the same run, grants and
+// timeline, and the Actor's next request continues them.
+func TestActorRestore(t *testing.T) {
+	dir := t.TempDir()
+	grants := filepath.Join(dir, "state", "grants.json")
+	out := filepath.Join(dir, "runs")
+	var docs []string
+	docs = append(docs, grantProfile, narrowProfile)
+	docs = append(docs, strings.Split(actorCeilings, "---\n")...)
+	f, addr := startFakeControl(t)
+	ca := newTestCA(t, "actor CA")
+	u := spiffeActor("team", "r1")
+	r1 := xfcc(ca.issue(t, leafOpts{uris: []string{u}}), u)
+	f.set(ActorInfo{ActorRef: ActorRef{"team", "r1"}, UID: "u-r1", Template: "researcher", State: "RUNNING"})
+
+	type agent struct {
+		api    *RunAPIServer
+		xp     *ExtProcServer
+		rec    *RunRecorder
+		events chan AuditEvent
+		dir    ActorDirectory
+	}
+	start := func(n int) *agent {
+		reg := NewRunRegistry()
+		a := &agent{events: make(chan AuditEvent, 256)}
+		api, err := NewRunAPIServer(filepath.Join(dir, "agent"+strconv.Itoa(n)+".sock"), nil, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api.Events = a.events
+		api.GrantsPath = grants
+		api.SetPolicy(actorSet(t, docs...))
+		go api.Serve()
+		t.Cleanup(func() { api.Close() })
+		if a.dir, err = DialSubstrate(SubstrateOptions{Addr: addr, Insecure: true}); err != nil {
+			t.Fatal(err)
+		}
+		api.EnableActors(a.dir, time.Hour)
+		if a.rec, err = NewCredentialRunRecorder(out, reg); err != nil {
+			t.Fatal(err)
+		}
+		a.xp = NewExtProcServer(api, "", a.events)
+		a.xp.Actors = &ActorVerifier{Roots: x509.NewCertPool(), TrustDomain: DefaultActorTrustDomain}
+		a.xp.Actors.Roots.AddCert(ca.cert)
+		a.xp.Directory = a.dir
+		a.api = api
+		return a
+	}
+	outer := map[string]interface{}{"source.address": "10.0.0.9:40000", "destination.address": "10.0.0.1:18443"}
+	connect := func(a *agent, host string) (ok bool, run string) {
+		t.Helper()
+		req, hh := reqWith(outer, "CONNECT", host+":443", "", map[string]string{"x-forwarded-client-cert": r1})
+		resp, _ := a.xp.onHeaders(context.Background(), req, hh)
+		ir := resp.GetImmediateResponse()
+		if ir == nil {
+			return true, ""
+		}
+		var body map[string]interface{}
+		json.Unmarshal(ir.GetBody(), &body)
+		run, _ = body["run"].(string)
+		return false, run
+	}
+	drain := func(a *agent) (done *RunTimeline) {
+		t.Helper()
+		for len(a.events) > 0 {
+			tl, err := a.rec.Handle(<-a.events)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tl != nil {
+				done = tl
+			}
+		}
+		return done
+	}
+
+	first := start(1)
+	if ok, _ := connect(first, "github.com"); !ok {
+		t.Fatal("github.com refused before the restart")
+	}
+	run, cg, _ := first.api.ActorRun("u-r1")
+	if ok, got := connect(first, "pypi.org"); ok || got != run {
+		t.Fatalf("pypi.org before the restart: allowed %v, run %q", ok, got)
+	}
+	drain(first)
+	if errs := first.rec.Flush(); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+
+	second := start(2)
+	rep, err := second.api.Restore()
+	if err != nil || rep.Restored != 1 || len(rep.Revoked) != 0 {
+		t.Fatalf("restore: %+v, %v", rep, err)
+	}
+	restored := second.api.RestoredStarts()
+	if len(restored) != 1 || len(second.api.RestoredStarts()) != 0 {
+		t.Fatalf("restored starts: %v", restored)
+	}
+	for _, ev := range restored {
+		if _, err := second.rec.Handle(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, gotCg, ok := second.api.ActorRun("u-r1"); !ok || got != run || gotCg != cg {
+		t.Fatalf("after the restart: run %q (%d), want %q (%d)", got, gotCg, run, cg)
+	}
+	// The same grants: the template's ceiling still refuses pypi.org.
+	if ok, got := connect(second, "pypi.org"); ok || got != run {
+		t.Errorf("pypi.org after the restart: allowed %v, run %q", ok, got)
+	}
+	if ok, _ := connect(second, "github.com"); !ok {
+		t.Error("github.com refused after the restart")
+	}
+	// A new Actor's run does not take the restored run's id.
+	u2 := spiffeActor("team", "w1")
+	f.set(ActorInfo{ActorRef: ActorRef{"team", "w1"}, UID: "u-w1", Template: "writer", State: "RUNNING"})
+	req, hh := reqWith(outer, "CONNECT", "github.com:443", "", map[string]string{"x-forwarded-client-cert": xfcc(ca.issue(t, leafOpts{uris: []string{u2}}), u2)})
+	second.xp.onHeaders(context.Background(), req, hh)
+	if _, cg2, ok := second.api.ActorRun("u-w1"); !ok || cg2 <= cg {
+		t.Errorf("new Actor's run id %d, restored run's %d", cg2, cg)
+	}
+
+	f.remove(ActorRef{"team", "r1"})
+	second.api.checkActors(second.dir)
+	var tl *RunTimeline
+	for len(second.events) > 0 {
+		got, err := second.rec.Handle(<-second.events)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != nil && got.RunID == run {
+			tl = got
+		}
+	}
+	if tl == nil {
+		t.Fatal("the restored run's timeline did not finish")
+	}
+	var before, after int
+	for _, e := range tl.Events {
+		if e.Type == "http" && strings.HasPrefix(e.DstName, "pypi.org") {
+			before++
+		}
+		if e.Type == "http" && strings.HasPrefix(e.DstName, "github.com") {
+			after++
+		}
+	}
+	if before != 2 || after != 2 || len(tl.Restored) != 1 || tl.Actor == nil || tl.Actor.UID != "u-r1" {
+		t.Errorf("timeline: %d pypi.org and %d github.com decisions (want 2 and 2), restored %v, actor %+v", before, after, tl.Restored, tl.Actor)
+	}
+	// Ended, it is not restored again.
+	third := start(3)
+	if rep, err := third.api.Restore(); err != nil || rep.Restored != 1 {
+		t.Errorf("third restore: %+v, %v (want only w1's run)", rep, err)
+	}
+	if _, _, ok := third.api.ActorRun("u-r1"); ok {
+		t.Error("an ended Actor run was restored")
+	}
+}

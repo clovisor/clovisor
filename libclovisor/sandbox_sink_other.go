@@ -27,3 +27,6 @@ type SandboxSink struct {
 func (s *SandboxSink) Listen() error { return errors.New("the sandbox sink needs Linux") }
 func (s *SandboxSink) Serve() error  { return errors.New("the sandbox sink needs Linux") }
 func (s *SandboxSink) Close()        {}
+func (s *SandboxSink) Stats() SinkStats {
+	return SinkStats{Accepted: s.Accepted.Load(), Refused: s.Refused.Load()}
+}

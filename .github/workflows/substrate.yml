@@ -1,0 +1,105 @@
+# Clovisor with Agent Substrate on kind (milestones 7.4 to 7.6), by hand
+# and weekly: Substrate at the pinned commit with Clovisor's hook patch,
+# its egress and sandbox demos (make substrate-setup), then the end-to-end
+# check (make substrate-e2e): the gateway's decisions, Actor runs across a
+# Clovisor restart, the gVisor sandbox audit, and Claude Code as an Actor
+# against the scripted model. Not on every push: Substrate's images are
+# built from source, and the cluster needs about 10 GB of disk.
+#
+# x86_64 only: GitHub's arm64 runners have no nested virtualization, and
+# Substrate's own e2e runs on x86_64. Locally, the same targets run on
+# arm64 (docs/operator-guide.md §16).
+name: substrate
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # -o pipefail: a step that tees its log fails when its make does.
+    shell: bash
+
+jobs:
+  e2e:
+    name: kind e2e (x86_64)
+    runs-on: ubuntu-24.04
+    # Substrate's images, its cluster, then the e2e: Substrate's own lane
+    # allows two hours.
+    timeout-minutes: 150
+    env:
+      # Substrate builds with buildx; its envoy-dataplane (Rust) build is
+      # cached in GitHub's cache, as Substrate's CI caches it.
+      DOCKER_BUILD_FLAGS: >-
+        --cache-from type=gha,scope=clovisor-envoy-dataplane
+        --cache-to type=gha,mode=max,scope=clovisor-envoy-dataplane,ignore-error=true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.x"
+      - name: Free disk
+        # The runner's preinstalled toolchains Substrate does not use.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af >/dev/null
+          df -h /
+      - name: Set up Docker Buildx
+        # The docker-container driver can use GitHub's cache. Host
+        # networking and plain HTTP let it push to kind's registry.
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5001"]
+              http = true
+      - name: Expose GitHub's runtime to buildx
+        # buildx's gha cache reads these from the environment, which the
+        # runner passes to actions only.
+        uses: actions/github-script@v8
+        with:
+          script: |
+            for (const [key, value] of Object.entries(process.env)) {
+              if (key.startsWith('ACTIONS_')) core.exportVariable(key, value);
+            }
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml zstd
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Cluster (make substrate-setup)
+        run: make substrate-setup 2>&1 | tee setup.log
+      - name: End to end (make substrate-e2e)
+        run: make substrate-e2e 2>&1 | tee e2e.log
+      - name: Results
+        if: always()
+        run: |
+          {
+            echo "### Clovisor with Agent Substrate on kind"
+            sed 's/\x1b\[[0-9;]*m//g' e2e.log 2>/dev/null | grep -E '^(PASS|FAIL) |^== result' | sed 's/^/    /' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h /
+      - name: Cluster state
+        if: failure()
+        run: |
+          K="kubectl --context kind-kind"
+          $K get workerpool,pods -A -o wide || true
+          for n in clovisor-system ate-system; do
+            for p in $($K -n $n get pods -o name 2>/dev/null); do
+              echo "--- $n $p"; $K -n $n logs "$p" --all-containers --tail=200 2>/dev/null || true
+            done
+          done > cluster.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: substrate-e2e.log
+          path: |
+            setup.log
+            e2e.log
+            cluster.log
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,0 +1,51 @@
+# An ActorTemplate (protojson-shaped ateapi.ActorTemplate) for a coding
+# agent as an Agent Substrate Actor (milestone 7.6), in the sandbox demo's
+# atespace and pool. ${AGENT} is the agent, ${IMAGE} build.sh's output,
+# ${MODEL} the model's base URL. Created with
+# `kubectl ate create actor-template -f -`.
+#
+# The Actor runs what it is sent (the sandbox demo's process server), so a
+# turn is the agent's command sent to it. It trusts the egress gateway's
+# CA, so what Substrate terminates, Clovisor decides request by request.
+metadata:
+  atespace: ate-demo-sandbox
+  name: ${AGENT}
+workerSelector:
+  matchLabels:
+    workload: sandbox
+containers:
+- name: agent
+  image: ${IMAGE}
+  env:
+  - name: PORT
+    value: "80"
+  - name: HOME
+    value: /root
+  - name: SHELL
+    value: /bin/bash
+  - name: MODEL_URL
+    value: ${MODEL}
+  - name: NODE_EXTRA_CA_CERTS
+    value: /run/ate/egress-trust-bundle/trust-bundle.pem
+  - name: SSL_CERT_FILE
+    value: /run/ate/egress-trust-bundle/trust-bundle.pem
+  volumeMounts:
+  - name: system-info
+    mountPath: /run/ate
+volumes:
+- name: system-info
+  systemInfo:
+    dataSources:
+    - trustBundle:
+        names:
+        - egress-mitm.ate.dev
+        - system-roots.ate.dev
+        path: egress-trust-bundle/trust-bundle.pem
+# One turn of each agent fits 1 GiB, as the sandbox demo's template: its
+# pool's Workers have room for no more.
+resources:
+  limits:
+    cpuMillicores: 2000
+    memoryBytes: 1073741824 # 1Gi
+snapshotConfig:
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY

@@ -1,0 +1,8 @@
+# The coding agents as Actors (milestone 7.6; deploy/substrate/agents):
+# every ActorTemplate in the sandbox demo's atespace but the demo's own,
+# whose ceiling names its template and so comes first.
+kind: ProfileCeiling
+metadata: { name: agents-demo }
+spec:
+  appliesTo: { atespace: ate-demo-sandbox }
+  default: agents-demo

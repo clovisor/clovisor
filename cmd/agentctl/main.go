@@ -556,6 +556,22 @@ func showStatus() error {
 		fmt.Printf("TLS capture   for profiles that ask: %s; Go crypto/tls, %s\n", strings.Join(s.TLSCapture, ", "), s.TLSGo)
 	}
 	fmt.Printf("Lost events   %d (ring buffer full), %d suppressed (a run over its event budget)\n", s.LostEvents, s.SuppressedEvents)
+	if sb := s.Sandbox; sb != nil {
+		fmt.Printf("Sandboxes     %d events recorded, %d for Actors Substrate lacks, %d dropped\n", sb.Events, sb.Unattributed, sb.Dropped)
+		if len(sb.Sinks) == 0 {
+			fmt.Printf("  no sink has reported\n")
+		}
+		for _, k := range sb.Sinks {
+			line := fmt.Sprintf("  %s: %d sandboxes accepted, %d refused", k.Node, k.Accepted, k.Refused)
+			if age := time.Since(k.Seen); age > 3*clovisor.SinkHeartbeat {
+				line += fmt.Sprintf("; silent for %s", age.Truncate(time.Second))
+			}
+			fmt.Println(line)
+			if k.Refused > 0 {
+				fmt.Printf("    last refused %s: %s\n", k.LastRefusalAt.Format(time.RFC3339), k.LastRefusal)
+			}
+		}
+	}
 	return nil
 }
 

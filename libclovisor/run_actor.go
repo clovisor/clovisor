@@ -27,6 +27,7 @@ type actorState struct {
 	enabled bool
 	byUID   map[string]string    // Actor UID -> run id
 	info    map[string]ActorInfo // run id -> the Actor, as last seen
+	dir     ActorDirectory
 }
 
 // EnableActors makes runs Agent Substrate Actors (milestone 7.3): they are
@@ -34,7 +35,7 @@ type actorState struct {
 // end when Substrate no longer has the Actor. dir is checked every check.
 func (s *RunAPIServer) EnableActors(dir ActorDirectory, check time.Duration) {
 	s.mu.Lock()
-	s.actors = actorState{enabled: true, byUID: map[string]string{}, info: map[string]ActorInfo{}}
+	s.actors = actorState{enabled: true, byUID: map[string]string{}, info: map[string]ActorInfo{}, dir: dir}
 	s.mu.Unlock()
 	if check <= 0 {
 		check = DefaultActorCheck
@@ -145,6 +146,7 @@ func (s *RunAPIServer) RunForActor(a ActorInfo) (runID string, runCg uint64, eff
 	s.reg.Put(RunMeta{RunID: runID, Command: []string{"actor", a.String()}, UID: os.Geteuid(), StartedAt: time.Now().UTC(),
 		Policy: runPolicyRecord(binding), Actor: &act})
 	s.emit(EventRunStart, runID, runCg)
+	s.saveGrants()
 	granted := "unprofiled"
 	if binding != nil {
 		g := binding.Effective.Layers[0]

@@ -70,6 +70,9 @@ func main() {
 		out = fwd.Send
 	}
 	sink := &clovisor.SandboxSink{Dir: *dir, ActorsDir: *actorsDir, Out: out}
+	if fwd != nil {
+		fwd.Stats = sink.Stats
+	}
 	if err := sink.Listen(); err != nil {
 		log.Fatalf("sandbox sink: %v", err)
 	}

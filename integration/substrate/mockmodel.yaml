@@ -1,0 +1,40 @@
+# The scripted model (integration/mockmodel) in the cluster, for Claude
+# Code as an Actor (milestone 7.6). ${MOCK_IMAGE} is the image e2e.sh
+# builds. Plain HTTP on port 80: the Actor's model calls go through
+# Substrate's cleartext egress chain, so Clovisor decides each one.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mockmodel
+  namespace: egress-target
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: mockmodel }
+  template:
+    metadata:
+      labels: { app: mockmodel }
+    spec:
+      securityContext: { runAsUser: 65532, runAsNonRoot: true }
+      containers:
+      - name: mockmodel
+        image: ${MOCK_IMAGE}
+        args: ["-listen", ":8080", "-cmd", "curl -s http://whoami.egress-target.svc.cluster.local/allowed"]
+        ports:
+        - { name: http, containerPort: 8080 }
+        readinessProbe:
+          tcpSocket: { port: http }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mockmodel
+  namespace: egress-target
+spec:
+  selector: { app: mockmodel }
+  ports:
+  - { name: http, port: 80, targetPort: http }

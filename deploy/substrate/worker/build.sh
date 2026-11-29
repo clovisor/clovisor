@@ -49,6 +49,5 @@ FROM ${BASE}
 LABEL dev.clovisor.worker-base="${BASE}"
 COPY internal_flags.json ${KD}/internal_flags.json
 DOCKERFILE
-docker build -q -t "${OUT}" "${WORK}" >/dev/null
-docker push -q "${OUT}" >/dev/null
+docker buildx build -q --push -t "${OUT}" "${WORK}" >/dev/null
 echo "${OUT}: ${BASE}, with ${FLAG} on create and restore"

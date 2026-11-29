@@ -51,6 +51,10 @@ type runGrant struct {
 	Layers     []grantLayer    `json:"layers,omitempty"`
 	Ceiling    policy.NetGrant `json:"ceiling"`
 	Meta       RunMeta         `json:"meta"`
+	// Actor is an Actor run's Actor, as last seen (milestone 7.6). Such a
+	// run has no cgroup: CgroupID is the run's synthetic id, under which
+	// its timeline is filed.
+	Actor *ActorInfo `json:"actor,omitempty"`
 }
 
 // grantLayer is a layer by profile version, or a built-in one.
@@ -75,7 +79,7 @@ const grantFileVersion = 1
 // Errors are logged: a run must not fail because its record could not be
 // written, but the operator should hear of it.
 func (s *RunAPIServer) saveGrants() {
-	if s.GrantsPath == "" || s.cm == nil {
+	if s.GrantsPath == "" || (s.cm == nil && !s.ActorIdentity()) {
 		return
 	}
 	s.grantMu.Lock()
@@ -87,7 +91,11 @@ func (s *RunAPIServer) saveGrants() {
 			continue // a session ends with its connection, so with the node agent
 		}
 		g := runGrant{RunID: runID, CgroupID: s.runCg[runID], Parent: s.parentOf[runID], Creator: s.creators[runID]}
-		if p, ok := s.cm.GetRunCgroupPath(runID); ok {
+		if a, ok := s.actors.info[runID]; ok {
+			g.Actor = &a
+		} else if s.cm == nil {
+			continue
+		} else if p, ok := s.cm.GetRunCgroupPath(runID); ok {
 			if rel, err := filepath.Rel(s.cm.GetAgentsDir(), p); err == nil {
 				g.CgroupPath = rel
 			}
@@ -198,7 +206,7 @@ func (r RestoreReport) String() string {
 // (endFor), or the reaper ends them once they are empty.
 func (s *RunAPIServer) Restore() (RestoreReport, error) {
 	var rep RestoreReport
-	if s.cm == nil {
+	if s.cm == nil && !s.ActorIdentity() {
 		return rep, nil // credential identity: tokens do not survive, so runs fail closed at the proxy
 	}
 	f, err := readGrants(s.GrantsPath)
@@ -236,6 +244,19 @@ func (s *RunAPIServer) Restore() (RestoreReport, error) {
 	depth := func(g runGrant) int { return strings.Count(g.CgroupPath, "/") }
 	sort.SliceStable(f.Runs, func(i, j int) bool { return depth(f.Runs[i]) < depth(f.Runs[j]) })
 	for _, g := range f.Runs {
+		if g.Actor != nil || s.cm == nil {
+			if g.Actor == nil || !s.ActorIdentity() {
+				rep.Gone++ // a run of another identity mode
+				continue
+			}
+			eff, why := s.restoreLayers(g, profile)
+			if why != "" {
+				rep.Revoked = append(rep.Revoked, g.RunID+": "+why)
+			}
+			s.adoptActor(g, eff)
+			rep.Restored++
+			continue
+		}
 		path := filepath.Join(s.cm.GetAgentsDir(), g.CgroupPath)
 		if g.CgroupPath == "" || strings.HasPrefix(g.CgroupPath, "..") || RunIDFromPath(path) != g.RunID {
 			rep.Gone++
@@ -258,39 +279,118 @@ func (s *RunAPIServer) Restore() (RestoreReport, error) {
 				continue
 			}
 		}
-		var eff *policy.Effective
-		var why string
-		if g.Profiled {
-			eff = &policy.Effective{Ceiling: g.Ceiling}
-			for _, gl := range g.Layers {
-				var cp *policy.CompiledProfile
-				var err error
-				if gl.Builtin != "" {
-					cp, err = policy.BuiltinProfile(gl.Builtin, gl.Message)
-				} else {
-					cp, err = profile(gl.Version)
-				}
-				if err != nil {
-					why = err.Error()
-					break
-				}
-				eff.Layers = append(eff.Layers, policy.Layer{Profile: cp, Source: gl.Source})
-			}
-			if why != "" || len(eff.Layers) == 0 {
-				if why == "" {
-					why = "no layers recorded"
-				}
-				msg := "Egress for this run was revoked: the node agent restarted and could not restore its policy (" + why + "). Start the run again."
-				rev, _ := policy.BuiltinProfile(policy.BuiltinRevoked, msg)
-				eff = &policy.Effective{Layers: []policy.Layer{{Profile: rev, Source: "node agent: not restored"}}, Ceiling: policy.NetGrant{}}
-				rep.Revoked = append(rep.Revoked, g.RunID+": "+why)
-			}
+		eff, why := s.restoreLayers(g, profile)
+		if why != "" {
+			rep.Revoked = append(rep.Revoked, g.RunID+": "+why)
 		}
 		s.adopt(g, path, eff)
 		rep.Restored++
 	}
 	s.saveGrants() // without the runs that ended meanwhile
+	s.mu.Lock()
+	dir := s.actors.dir
+	s.mu.Unlock()
+	if dir != nil && rep.Restored > 0 {
+		// Actors deleted while the node agent was down: their runs end
+		// now, not at the next check.
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.checkActors(dir)
+		}()
+	}
 	return rep, nil
+}
+
+// restoreLayers rebuilds a restored run's policy from its grant: nil for
+// an unprofiled run. A run whose layers cannot be rebuilt is revoked,
+// never left unprofiled, and why says so.
+func (s *RunAPIServer) restoreLayers(g runGrant, profile func(string) (*policy.CompiledProfile, error)) (eff *policy.Effective, why string) {
+	if !g.Profiled {
+		return nil, ""
+	}
+	eff = &policy.Effective{Ceiling: g.Ceiling}
+	for _, gl := range g.Layers {
+		var cp *policy.CompiledProfile
+		var err error
+		if gl.Builtin != "" {
+			cp, err = policy.BuiltinProfile(gl.Builtin, gl.Message)
+		} else {
+			cp, err = profile(gl.Version)
+		}
+		if err != nil {
+			why = err.Error()
+			break
+		}
+		eff.Layers = append(eff.Layers, policy.Layer{Profile: cp, Source: gl.Source})
+	}
+	if why == "" && len(eff.Layers) > 0 {
+		return eff, ""
+	}
+	if why == "" {
+		why = "no layers recorded"
+	}
+	again := "Start the run again."
+	if g.Actor != nil {
+		again = "Delete the Actor and create it again."
+	}
+	msg := "Egress for this run was revoked: the node agent restarted and could not restore its policy (" + why + "). " + again
+	rev, _ := policy.BuiltinProfile(policy.BuiltinRevoked, msg)
+	return &policy.Effective{Layers: []policy.Layer{{Profile: rev, Source: "node agent: not restored"}}, Ceiling: policy.NetGrant{}}, why
+}
+
+// adoptActor binds a restored Actor run as RunForActor binds a new one
+// (milestone 7.6): the same run id and synthetic id, so its timeline
+// resumes, and the same grants. Whether the Actor still exists is the
+// next check's to say, or its next request's.
+func (s *RunAPIServer) adoptActor(g runGrant, eff *policy.Effective) {
+	s.mu.Lock()
+	s.actors.byUID[g.Actor.UID] = g.RunID
+	s.actors.info[g.RunID] = *g.Actor
+	s.active[g.RunID] = true
+	s.runByCg[g.CgroupID] = g.RunID
+	s.runCg[g.RunID] = g.CgroupID
+	if g.CgroupID > s.nextCg {
+		s.nextCg = g.CgroupID
+	}
+	if eff != nil {
+		b := &boundRun{runID: g.RunID, uid: g.UID, cgroupID: g.CgroupID, eff: eff, started: g.Started}
+		s.bound[g.RunID] = b
+		s.byCg[g.CgroupID] = b
+	}
+	s.mu.Unlock()
+	m := g.Meta
+	m.RunID, m.UID = g.RunID, g.UID
+	act := *g.Actor
+	m.Actor = &act
+	m.Restored = append(m.Restored, time.Now().UTC())
+	if eff != nil && len(eff.Layers) == 1 && eff.Layers[0].Source == "node agent: not restored" && m.Policy != nil {
+		np := *m.Policy
+		np.Layers = append(append([]PolicyLayer{}, m.Policy.Layers...), layerRecord(eff.Layers[0], time.Now().UTC()))
+		m.Policy = &np
+	}
+	s.reg.Put(m)
+	if s.OnRunStart != nil {
+		s.OnRunStart(g.RunID, g.CgroupID)
+	}
+	// For the recorder before any of the run's new events: where the run
+	// is filed, and that its timeline resumes.
+	ev := AuditEvent{Type: EventRunStart, Timestamp: time.Now(), CgroupID: g.CgroupID, RunCgroupID: g.CgroupID,
+		Data: RunData{CgroupPath: s.virtualPath(g.RunID), Restored: true}}
+	s.mu.Lock()
+	s.restoredStarts = append(s.restoredStarts, ev)
+	s.mu.Unlock()
+	log.Printf("run api: run %s for Actor %s (uid %s) restored", g.RunID, g.Actor, g.Actor.UID)
+}
+
+// RestoredStarts returns, once, the start events of the Actor runs
+// Restore took back, for the recorder to handle before any other event.
+func (s *RunAPIServer) RestoredStarts() []AuditEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	evs := s.restoredStarts
+	s.restoredStarts = nil
+	return evs
 }
 
 // adopt binds a restored run as create binds a new one.

@@ -612,7 +612,7 @@ func (r *RunRecorder) state(ev AuditEvent, path string) *runState {
 			return r.Meta.CallFor(cg)
 		},
 	}
-	if ev.Type == EventRunStart {
+	if rd, _ := ev.Data.(RunData); ev.Type == EventRunStart && !rd.Restored {
 		st.sawStart = true
 	} else {
 		prev, err := ReadRunTimeline(r.timelinePath(runID))

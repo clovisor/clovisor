@@ -49,4 +49,7 @@ type NodeStatus struct {
 	TLSCapture []string `json:"tls_capture,omitempty"`
 	// TLSGo is the Go versions whose crypto/tls is probed (milestone 6.3).
 	TLSGo string `json:"tls_go,omitempty"`
+	// Sandbox is the sandbox audit's sinks and events (milestone 7.6),
+	// with -sandbox-listen.
+	Sandbox *SandboxStatus `json:"sandbox,omitempty"`
 }

@@ -5344,7 +5344,7 @@ Still to do:
   (an upstream proposal and a local patch), on kind, against Substrate's
   real API. That checks the copied API on the wire too;
 - Actor runs across a node agent restart: an Actor's next request now
-  starts a new run;
+  starts a new run (done in 7.6);
 - the MCP gateway still knows a session as its run: with cgroup identity
   it identifies by cgroup alone, and it does not know Actors.
 
@@ -5492,7 +5492,7 @@ Still to do:
 - the upstream proposal, filed when the user decides;
 - Actor runs across a restart: the pod's runs are in memory, so a
   restart starts new runs, and the old ones' timelines are lost unless
-  the state directory is a volume;
+  the state directory is a volume (done in 7.6);
 - more than one replica: an Actor's requests can reach any replica, so
   runs would need to be shared, or replicas made sticky by Actor;
 - bodies, responses and passthrough TLS, which need Substrate's help
@@ -5637,6 +5637,122 @@ Still to do:
   for yet;
 - the sink's own refusals counted in Clovisor's status, not only its log;
 - micro-VM sandboxes, which have no Runtime Monitoring.
+
+#### 7.6 status (2026-11-29)
+
+Decided: Claude Code as an Actor first, then Codex, Gemini CLI and
+OpenCode, the four agents 7.1 validated on nodes. Also in 7.6:
+Actor runs across a restart, the sink's refusals in Clovisor's status,
+and the kind e2e in CI.
+
+Implemented:
+- **Actor runs survive a restart.** They are in the grants file with
+  their layers, as cgroup runs are (6.1), keyed by their synthetic id.
+  - A node agent that starts with the same state directory takes them
+    back: the same run id, grants and profile version. Actors deleted
+    meanwhile are checked at once, not at the next 30s check.
+  - The recorder gets each restored run's start, marked `restored`, before
+    any other event. Its timeline resumes from the partial one written at
+    shutdown, with a `gap`. Without that ordering, the run's first event
+    after the restart was filed as `cg-<id>`.
+  - `clovisor.yaml` claims a 1 GiB `ReadWriteOnce` volume for the state
+    directory, in place of the emptyDir.
+- **Sink refusals in status.** A sink's batches carry its counters:
+  accepted, refused, and why the last refusal was made. With no events
+  it sends them every 15s. `agentctl status` lists each node's sink, and
+  marks one silent after 45s. Clovisor logs each new refusal.
+- **The coding agents as Actors** (`deploy/substrate/agents`): one image
+  per agent, from Substrate's sandbox demo image (Alpine and its process
+  server), with bash, curl, and the agent:
+  - Claude Code 2.1.332's and OpenCode 1.19.6's musl builds; OpenCode
+    also needs Alpine's `libstdc++`;
+  - Codex 0.172.0's musl binaries and `rg`;
+  - Gemini CLI 0.71.1's bundle, on Alpine's Node 24.
+
+  Each package is taken from `integration/agents/package-lock.json`,
+  checked against its sha512 integrity. One ActorTemplate and one turn
+  script serve all four, and the agents share one profile and an
+  atespace ceiling. The template trusts the gateway's CA. The scripted
+  model runs in the cluster on plain HTTP, port 80, so its calls go
+  through Substrate's cleartext chain.
+- **CI:** `.github/workflows/substrate.yml`, weekly and by hand, on
+  GitHub's x86_64 runner, as Substrate's own kind e2e runs: setup, then
+  the e2e. Image builds now use `docker buildx build --push`, which
+  works with any builder, including CI's container builder with
+  GitHub's cache.
+- **Operator guide §17,** Kubernetes with Agent Substrate: the pieces,
+  install order, policy changes, restarts and upgrades, monitoring,
+  agents as Actors, removal.
+
+Tests:
+- `TestActorRestore`: across a restart, the same run, synthetic id and
+  grants. The template's ceiling still refuses what it refused, and a
+  new Actor's run does not reuse the id. One timeline holds both sides,
+  marked restored once. An ended run is not restored again. Without the
+  restored start, the timeline loses the decisions from before the
+  restart, and the test fails.
+- `TestSandboxReceiver`: the heartbeat's counters with no events, then a
+  refusal reported with its reason and time. `TestSandboxSink`: a
+  refusal in the sink's counters.
+- `make check`, and `-race` on the new paths.
+- `make substrate-e2e` on kind (arm64): 70 passed, including the 33 of
+  7.5. New:
+  - Clovisor scaled to zero and back: the new pod restored the Actor's
+    run, the Actor's requests continued in it, and its one timeline has
+    both allows, marked restored;
+  - `agentctl status` lists the node's sink, refusing none;
+  - for each of the four agents, its template got its golden snapshot,
+    and its Actor ran one turn (prompt `MOCK-RUN: curl -s …/secret`):
+    - the turn finished;
+    - the model asked for its shell tool;
+    - the tool's GET was refused by `no-secret`, and the narration
+      reached the model;
+  - each timeline has, side by side:
+    - two or three model calls, allowed by `mock-model`, on each agent's
+      own API path;
+    - the refused GET;
+    - the exec of the agent, with the SHA-256 of the binary put in the
+      image (Gemini CLI: Node's);
+    - the tool's `curl` with its argv;
+    - everything else it reached, refused: Claude Code's
+      `api.anthropic.com` calls, Codex's `api.github.com`, `chatgpt.com`
+      and `ab.chatgpt.com`, Gemini CLI's `play.googleapis.com`, and
+      OpenCode's `models.opencode.ai` and `registry.npmjs.org`, all
+      terminated and refused by path.
+
+Found on the way:
+- **Claude Code needs bash.** Alpine's `sh` gets "No suitable shell
+  found" in the tool result, with the turn otherwise finishing: a check
+  on the narration alone would have hidden it.
+- **Its phoning home is decided by path here.** It trusted the gateway's
+  CA (`NODE_EXTRA_CA_CERTS`), so three requests to `api.anthropic.com`
+  were terminated and refused one by one, as was a `HEAD /api/hello` to
+  its base URL. Substrate's own Claude Code demo passes
+  `api.anthropic.com` through unread, where Clovisor would see nothing.
+- **One Bash call is four execs**: `bash -c env`, a login shell that
+  writes a snapshot, the sourced snapshot with `eval`, then the command.
+  The snapshot runs `rg`, `find` and `grep` as Claude Code's own binary.
+- **Every agent trusted the gateway's CA** through `NODE_EXTRA_CA_CERTS`
+  or `SSL_CERT_FILE`, so what they reach besides their model is decided
+  by path, not only by name.
+- **Disk.** The agent images leave about their size in Docker's build
+  cache, even with each image removed once pushed: 3.4 GB for the four.
+  With the cache pruned, the four cost about 1.5 GB in kind's registry
+  and on the node.
+- **The sandbox pool's Workers fit 1 GiB, not 2.** Substrate's
+  controller refused the golden snapshot ("the actor is larger than every
+  eligible worker"); the e2e now stops at that error, not a timeout.
+- **A partial timeline is not an ended one.** The e2e read the timeline
+  of a run restored after the restart before the run ended, and found
+  only the first half. It now waits for `ended_at`.
+
+Still to do:
+- the CI workflow has not run yet;
+- more than one replica, with runs shared or sticky by Actor;
+- what 7.4 and 7.5 left: bodies and responses from Substrate's hook, the
+  MCP gateway for Actors, the ActorTemplate receipt, more syscalls in the
+  sandbox audit, and the upstream asks;
+- the `LICENSE` file.
 
 ---
 

@@ -149,6 +149,10 @@ type ExecData struct {
 type RunData struct {
 	// Path relative to the cgroup v2 root, e.g. /agents/run-1a2b3c.
 	CgroupPath string
+	// Restored marks the start of a run a restarted node agent took back
+	// (an Actor's, milestone 7.6): its timeline resumes, as for a run
+	// first seen without a start.
+	Restored bool
 }
 
 // ConnectData contains connection event data

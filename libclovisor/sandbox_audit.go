@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,6 +59,39 @@ type SandboxEvent struct {
 type sandboxBatch struct {
 	Node   string         `json:"node"`
 	Events []SandboxEvent `json:"events"`
+	// Sink is the sending sink's counters, since it started (milestone
+	// 7.6): a batch with no events is its heartbeat.
+	Sink *SinkStats `json:"sink,omitempty"`
+}
+
+// SinkStats is what a node's sink has done since it started.
+type SinkStats struct {
+	Accepted uint64 `json:"accepted"` // sandboxes attributed and given a session
+	Refused  uint64 `json:"refused"`  // sandboxes refused: they did not start
+	// LastRefusal is why the latest refusal was made, and when.
+	LastRefusal   string    `json:"last_refusal,omitempty"`
+	LastRefusalAt time.Time `json:"last_refusal_at,omitempty"`
+}
+
+// SinkHeartbeat is how often a sink with nothing to send reports its
+// counters; a sink not heard from in three is reported as silent.
+const SinkHeartbeat = 15 * time.Second
+
+// SandboxStatus is the sandbox audit's part of agentctl status.
+type SandboxStatus struct {
+	Sinks  []SinkReport `json:"sinks"`
+	Events uint64       `json:"events"` // events recorded in runs
+	// Unattributed events were for Actors Substrate does not have;
+	// Dropped ones found the recorder full.
+	Unattributed uint64 `json:"unattributed"`
+	Dropped      uint64 `json:"dropped"`
+}
+
+// SinkReport is one node's sink, as last heard from.
+type SinkReport struct {
+	Node string    `json:"node"`
+	Seen time.Time `json:"seen"`
+	SinkStats
 }
 
 // SandboxSocket and SandboxSessionFile are a sink's files in its Dir.
@@ -139,6 +173,22 @@ type SandboxReceiver struct {
 
 	Unattributed atomic.Uint64 // events for an Actor Substrate does not have
 	Dropped      atomic.Uint64 // events the recorder had no room for
+	Accepted     atomic.Uint64 // events recorded
+
+	mu    sync.Mutex
+	sinks map[string]SinkReport // by node
+}
+
+// Status reports the sinks heard from, by node, and the events taken.
+func (r *SandboxReceiver) Status() SandboxStatus {
+	st := SandboxStatus{Events: r.Accepted.Load(), Unattributed: r.Unattributed.Load(), Dropped: r.Dropped.Load(), Sinks: []SinkReport{}}
+	r.mu.Lock()
+	for _, s := range r.sinks {
+		st.Sinks = append(st.Sinks, s)
+	}
+	r.mu.Unlock()
+	sort.Slice(st.Sinks, func(i, j int) bool { return st.Sinks[i].Node < st.Sinks[j].Node })
+	return st
 }
 
 // NewSandboxReceiver records into api's runs, through events.
@@ -184,6 +234,23 @@ func (r *SandboxReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "bad batch: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if b.Sink != nil {
+		node := b.Node
+		if node == "" {
+			node = "(unnamed)"
+		}
+		r.mu.Lock()
+		if r.sinks == nil {
+			r.sinks = map[string]SinkReport{}
+		}
+		if prev, ok := r.sinks[node]; ok && b.Sink.Refused > prev.Refused {
+			log.Printf("sandbox audit: the sink on %s refused %d sandboxes (%s)", node, b.Sink.Refused-prev.Refused, b.Sink.LastRefusal)
+		} else if !ok && b.Sink.Refused > 0 {
+			log.Printf("sandbox audit: the sink on %s has refused %d sandboxes (%s)", node, b.Sink.Refused, b.Sink.LastRefusal)
+		}
+		r.sinks[node] = SinkReport{Node: node, Seen: time.Now().UTC(), SinkStats: *b.Sink}
+		r.mu.Unlock()
+	}
 	accepted, unattributed := r.Record(req.Context(), b.Events)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]int{"accepted": accepted, "unattributed": unattributed})
@@ -225,6 +292,7 @@ func (r *SandboxReceiver) Record(ctx context.Context, evs []SandboxEvent) (accep
 			r.Dropped.Add(1)
 		}
 	}
+	r.Accepted.Add(uint64(accepted))
 	if unattributed > 0 {
 		r.Unattributed.Add(uint64(unattributed))
 	}
@@ -297,6 +365,9 @@ type SandboxForwarder struct {
 	URL    string
 	Node   string
 	Client *http.Client
+	// Stats, if set, are the sink's counters, sent with each batch and as
+	// a heartbeat every SinkHeartbeat.
+	Stats func() SinkStats
 
 	ch   chan SandboxEvent
 	mu   sync.Mutex
@@ -326,6 +397,8 @@ func (f *SandboxForwarder) Run(ctx context.Context) {
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
 	var batch []SandboxEvent
+	var sent SinkStats // the counters last sent, and when
+	var sentAt time.Time
 	flush := func() {
 		f.mu.Lock()
 		for uid, n := range f.lost {
@@ -334,13 +407,23 @@ func (f *SandboxForwarder) Run(ctx context.Context) {
 		}
 		f.lost = map[string]uint32{}
 		f.mu.Unlock()
-		if len(batch) == 0 {
+		var stats *SinkStats
+		if f.Stats != nil {
+			st := f.Stats()
+			if st != sent || time.Since(sentAt) >= SinkHeartbeat {
+				stats = &st
+			}
+		}
+		if len(batch) == 0 && stats == nil {
 			return
 		}
 		var err error
 		for try, wait := 0, 200*time.Millisecond; try < 4; try, wait = try+1, wait*2 {
-			if err = f.post(ctx, batch); err == nil {
+			if err = f.post(ctx, batch, stats); err == nil {
 				f.Sent.Add(uint64(len(batch)))
+				if stats != nil {
+					sent, sentAt = *stats, time.Now()
+				}
 				break
 			}
 			select {
@@ -378,8 +461,11 @@ func (f *SandboxForwarder) Run(ctx context.Context) {
 	}
 }
 
-func (f *SandboxForwarder) post(ctx context.Context, evs []SandboxEvent) error {
-	body, err := json.Marshal(sandboxBatch{Node: f.Node, Events: evs})
+func (f *SandboxForwarder) post(ctx context.Context, evs []SandboxEvent, stats *SinkStats) error {
+	if evs == nil {
+		evs = []SandboxEvent{}
+	}
+	body, err := json.Marshal(sandboxBatch{Node: f.Node, Events: evs, Sink: stats})
 	if err != nil {
 		return err
 	}
