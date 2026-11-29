@@ -15,6 +15,11 @@ on:
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
+  # And when the workflow itself changes, on any branch: by hand it can be
+  # started only once it is on the default branch.
+  push:
+    paths:
+      - .github/workflows/substrate.yml
 
 permissions:
   contents: read
