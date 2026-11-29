@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/clovisor/clovisor/libclovisor/policy"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -321,5 +322,135 @@ func TestGatewayListener(t *testing.T) {
 	}
 	if err := call(""); err == nil {
 		t.Error("a client with no certificate was admitted")
+	}
+}
+
+// Under audit, what only audit layers need the body of passes beside the
+// gateway, as their would-deny: enforced, it would be refused for want of
+// the body (milestone 7.6). An enforcing layer that needs it refuses it,
+// and one that needs none does not change that.
+const gatewayAuditProfile = `kind: AgentProfile
+metadata: { name: gaud }
+spec:
+  mode: audit
+  egress:
+    default: deny
+    rules:
+      - { name: up, to: { fqdn: ["upload.example"], ports: [443] }, action: allow }
+      - { name: llm, to: { fqdn: ["llm.example"], ports: [443] }, model: { allow: ["small-*"] }, budget: { tokens: 1000 }, action: allow }
+  content:
+    - { name: keys, regex: "AKIA[0-9A-Z]{16}", action: deny, to: { fqdn: ["upload.example"] } }
+`
+
+const gatewayOpenClamp = `kind: AgentProfile
+metadata: { name: eopen }
+spec:
+  mode: enforce
+  egress: { default: allow }
+`
+
+const gatewayBodyClamp = `kind: AgentProfile
+metadata: { name: ebody }
+spec:
+  mode: enforce
+  egress: { default: allow }
+  content:
+    - { name: keys2, regex: "AKIA[0-9A-Z]{16}", action: deny, to: { fqdn: ["upload.example"] } }
+`
+
+const gatewayAuditCeiling = `kind: ProfileCeiling
+metadata: { name: aud }
+spec:
+  appliesTo: { atespace: aud }
+  default: gaud
+`
+
+func TestSubstrateGatewayAudit(t *testing.T) {
+	dir := t.TempDir()
+	reg := NewRunRegistry()
+	events := make(chan AuditEvent, 256)
+	api, err := NewRunAPIServer(filepath.Join(dir, "agent.sock"), nil, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.Events = events
+	set := actorSet(t, gatewayAuditProfile, gatewayOpenClamp, gatewayBodyClamp, gatewayAuditCeiling)
+	api.SetPolicy(set)
+	go api.Serve()
+	defer api.Close()
+	f, addr := startFakeControl(t)
+	d, err := DialSubstrate(SubstrateOptions{Addr: addr, Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.EnableActors(d, time.Hour)
+	xp := NewExtProcServer(api, "", events)
+	xp.Gateway = &SubstrateGateway{}
+	xp.Directory = d
+	f.set(ActorInfo{ActorRef: ActorRef{"aud", "a1"}, UID: "u-a1", Template: "t", State: "RUNNING"})
+	attrs := map[string]interface{}{"source.address": "envoy://internal_client_address/", "destination.address": "envoy://mitm_listener/",
+		SubstrateActorAttr: spiffeActor("aud", "a1"), SubstrateDialedAttr: "10.0.0.5:443"}
+	post := func(host string) (bool, string) {
+		t.Helper()
+		req, hh := reqWith(attrs, "POST", host, "/v1/x", map[string]string{"content-type": "application/json"})
+		hh.EndOfStream = false
+		resp, st := xp.onHeaders(context.Background(), req, hh)
+		if st != nil {
+			t.Errorf("%s: a body stream beside the gateway", host)
+		}
+		if ir := resp.GetImmediateResponse(); ir != nil {
+			return false, string(ir.GetBody())
+		}
+		return true, ""
+	}
+	if ok, body := post("upload.example"); !ok {
+		t.Fatalf("audit content rule refused a body beside the gateway: %s", body)
+	}
+	if ok, body := post("llm.example"); !ok {
+		t.Fatalf("audit model rule and budget refused a body beside the gateway: %s", body)
+	}
+	runID, _, _ := api.ActorRun("u-a1")
+	layer := func(name string) policy.Layer {
+		for _, cp := range set.Compiled.Profiles {
+			if cp.Name == name {
+				return policy.Layer{Profile: cp, Source: "test clamp"}
+			}
+		}
+		t.Fatalf("no profile %s", name)
+		return policy.Layer{}
+	}
+	// An enforcing layer with no body rules: still the audit layer's would-deny.
+	if _, err := api.applyLayer(runID, layer("eopen"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, body := post("upload.example"); !ok {
+		t.Errorf("an enforcing clamp without body rules made the audit layer's need refuse: %s", body)
+	}
+	// An enforcing layer that needs the body: refused.
+	if _, err := api.applyLayer(runID, layer("ebody"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, body := post("upload.example"); ok || !strings.Contains(body, "does not send") {
+		t.Errorf("an enforcing content rule beside the gateway: allowed %v, %s", ok, body)
+	}
+
+	// The would-denies, under the audit layer.
+	var would []ContentData
+	for len(events) > 0 {
+		if ev := <-events; ev.Type == EventContent {
+			if cd := ev.Data.(ContentData); len(cd.Hits) > 0 && !cd.Hits[0].Enforced {
+				would = append(would, cd)
+			}
+		}
+	}
+	if len(would) != 3 {
+		t.Fatalf("%d would-deny records, want 3: %+v", len(would), would)
+	}
+	for _, cd := range would {
+		h := cd.Hits[0]
+		if h.Layer != "gaud" || h.Rule != gatewayBodyRule || h.Action != policy.ActionDeny || cd.Decision != policy.ActionAllow ||
+			!strings.Contains(cd.Message, "enforced, the request would be refused") {
+			t.Errorf("would-deny: %+v", cd)
+		}
 	}
 }

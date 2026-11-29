@@ -143,7 +143,7 @@ func TestActorReceipt(t *testing.T) {
 		"Profile     wide@sha256:",
 		"Substrate's EgressPolicy for the Actor decides first",
 		"tls_passthrough rules) never reaches Clovisor",
-		"Refused: what these rules cover", "under an audit profile too",
+		"Refused: what these rules cover",
 		"Not enforced: these rules need the node's kernel, or its local MCP gateway",
 	} {
 		if !strings.Contains(out, want) {
@@ -158,6 +158,30 @@ func TestActorReceipt(t *testing.T) {
 	if !strings.Contains(b.String(), "Ceiling     by-atespace") || !strings.Contains(b.String(), "Mode        audit") ||
 		strings.Contains(b.String(), "Refused:") {
 		t.Errorf("atespace receipt:\n%s", b.String())
+	}
+	// The same rules under audit: they would deny, and pass.
+	audit := strings.Replace(gatewayProfile, "mode: enforce", "mode: audit", 1)
+	p, _, err := ParseDocument([]byte(audit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, c, _ := ParseDocument([]byte(strings.Split(gatewayCeilings, "---\n")[0]))
+	none := func(string) (int, error) { return 0, ErrNoCeiling }
+	as, diags := NewSet(Options{Mode: ExplicitProxy, Actors: true}, []*AgentProfile{p}, []*ProfileCeiling{c}, none, none)
+	if len(diags) > 0 {
+		t.Fatal(diags)
+	}
+	r, _ = as.ResolveActor("team", "coder")
+	b.Reset()
+	r.Write(&b)
+	for _, re := range []string{`(?m)^model +would deny with a body `, `(?m)^content/aws-keys +would deny `, `(?m)^mcp/tools +would deny `,
+		`Would deny: the profile is audit-only`} {
+		if !regexp.MustCompile(re).MatchString(b.String()) {
+			t.Errorf("audit receipt lacks /%s/:\n%s", re, b.String())
+		}
+	}
+	if strings.Contains(b.String(), "Refused:") {
+		t.Errorf("audit receipt says refused:\n%s", b.String())
 	}
 	// No ceiling: unprofiled.
 	r, err = s.ResolveActor("elsewhere", "coder")

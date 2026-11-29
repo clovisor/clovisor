@@ -28,11 +28,15 @@ type ActorReceipt struct {
 // Gateway placements: what Clovisor does with a rule beside Substrate's
 // gateway.
 const (
-	gwHeaders  = "Clovisor, on request headers"
-	gwRefused  = "refused"
-	gwBodies   = "refused with a body"
-	gwNotHere  = "not enforced"
-	gwKernelNo = "no kernel part beside the gateway: the sandbox is gVisor's, and its egress Substrate's"
+	gwHeaders = "Clovisor, on request headers"
+	gwRefused = "refused"
+	gwBodies  = "refused with a body"
+	// Under audit, what the profile needs a body for passes, recorded as
+	// a would-deny: enforced, it would be refused.
+	gwWould       = "would deny"
+	gwWouldBodies = "would deny with a body"
+	gwNotHere     = "not enforced"
+	gwKernelNo    = "no kernel part beside the gateway: the sandbox is gVisor's, and its egress Substrate's"
 )
 
 // ResolveActor binds an Actor of atespace and template, as the node agent
@@ -93,25 +97,40 @@ func (r *ActorReceipt) Write(w io.Writer) error {
 	for _, cr := range cp.Rules {
 		rules[cr.Name] = cr
 	}
-	refused, unenforced := 0, 0
+	refused, would, unenforced := 0, 0, 0
 	for _, pl := range cp.Placements {
 		where, note := gatewayPlacement(cp, pl, rules[pl.Rule])
+		if cp.Mode == ModeAudit {
+			switch where {
+			case gwRefused:
+				where = gwWould
+			case gwBodies:
+				where = gwWouldBodies
+			}
+		}
 		switch where {
 		case gwRefused, gwBodies:
 			refused++
+		case gwWould, gwWouldBodies:
+			would++
 		case gwNotHere:
 			unenforced++
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", pl.Rule, where, note)
 	}
 	tw.Flush()
-	if refused+unenforced > 0 {
+	if refused+would+unenforced > 0 {
 		p("")
 	}
 	if refused > 0 {
 		p("Refused: what these rules cover needs the request body, a response, or a person,")
 		p("which Substrate's gateway does not give Clovisor. Clovisor refuses those requests")
-		p("rather than pass them undecided, under an audit profile too.")
+		p("rather than pass them undecided.")
+	}
+	if would > 0 {
+		p("Would deny: the profile is audit-only, so what these rules need the body, a")
+		p("response or a person for passes, recorded in the run as a would-deny: enforced,")
+		p("it would be refused for want of them.")
 	}
 	if unenforced > 0 {
 		p("Not enforced: these rules need the node's kernel, or its local MCP gateway. Where")

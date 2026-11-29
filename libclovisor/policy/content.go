@@ -440,3 +440,47 @@ func (v ContentVerdict) Redact(data []byte) []byte {
 	}
 	return out
 }
+
+// BodyLayers names the layers whose rules for a request to host need its
+// body or its MCP messages, split by whether they enforce (milestone 7.6:
+// beside Agent Substrate's gateway, which sends neither, a request only
+// audit layers need is let through as their would-deny). models and
+// budgets are the request's decision's; withBody: the request has one, so
+// content rules, model lists and budgets need it. MCP always does.
+func (e *Effective) BodyLayers(host string, models []ModelCheck, budgets []BudgetCheck, withBody bool) (enforcing, audit []string) {
+	host = NormalizeHost(host)
+	seen := map[string]bool{}
+	add := func(layer string, enforced bool) {
+		if seen[layer] {
+			return
+		}
+		seen[layer] = true
+		if enforced {
+			enforcing = append(enforcing, layer)
+		} else {
+			audit = append(audit, layer)
+		}
+	}
+	for _, l := range e.Layers {
+		needs := l.Profile.MCPServerRule(nil, host) != ""
+		if withBody {
+			for _, cc := range l.Profile.content {
+				if cc.applies(host) {
+					needs = true
+				}
+			}
+		}
+		if needs {
+			add(l.Profile.Name, l.Profile.Enforcing())
+		}
+	}
+	if withBody {
+		for _, m := range models {
+			add(m.Layer, m.Enforced)
+		}
+		for _, b := range budgets {
+			add(b.Layer, b.Enforced)
+		}
+	}
+	return enforcing, audit
+}

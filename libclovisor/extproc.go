@@ -407,6 +407,10 @@ func (s *ExtProcServer) resolvesTo(host string, a netip.Addr) bool {
 	return false
 }
 
+// gatewayBodyRule names, in a would-deny, what an audit layer would have
+// refused beside Substrate's gateway: a request it needs the body of.
+const gatewayBodyRule = "(needs the body)"
+
 // onHeaders decides a request on its headers. The stream state it returns,
 // if any, is for a request whose body or MCP traffic ext_proc inspects.
 func (s *ExtProcServer) onHeaders(ctx context.Context, req *extprocv3.ProcessingRequest, h *extprocv3.HttpHeaders) (*extprocv3.ProcessingResponse, *streamState) {
@@ -431,14 +435,33 @@ func (s *ExtProcServer) onHeaders(ctx context.Context, req *extprocv3.Processing
 	}
 	if s.Gateway != nil && (o.mcp != nil || hasBody) {
 		// Substrate's gateway sends Clovisor request headers only. What
-		// needs a body or a response cannot be checked, so is refused,
-		// as an unterminated tunnel's is.
+		// an enforcing layer needs a body or a response for cannot be
+		// checked, so is refused, as an unterminated tunnel's is. What
+		// only audit layers need passes, as their would-deny: under
+		// enforce, it would be refused for want of the body.
 		what := "the request body (content rules, its model, or a budget)"
 		if o.mcp != nil {
 			what = "its MCP messages and their answers"
 		}
-		return refuse(typev3.StatusCode_Forbidden, "needs the body",
-			fmt.Sprintf("Policy for %s reads %s, which Substrate's gateway does not send to Clovisor, so the request was not sent.", d.Host, what))
+		var budgets []policy.BudgetCheck
+		for _, b := range o.budgets {
+			budgets = append(budgets, b.BudgetCheck)
+		}
+		enforcing, audit := o.eff.BodyLayers(d.Host, o.models, budgets, hasBody)
+		if len(enforcing) > 0 || len(audit) == 0 {
+			if len(enforcing) > 0 {
+				d.Layer = enforcing[0]
+			}
+			return refuse(typev3.StatusCode_Forbidden, "needs the body",
+				fmt.Sprintf("Policy for %s reads %s, which Substrate's gateway does not send to Clovisor, so the request was not sent.", d.Host, what))
+		}
+		cd := ContentData{Host: d.Host, Port: d.Port, Method: d.Method, Path: d.Path, Where: "body", Decision: policy.ActionAllow}
+		for _, l := range audit {
+			cd.Hits = append(cd.Hits, ContentHitData{Layer: l, Rule: gatewayBodyRule, Action: policy.ActionDeny})
+		}
+		cd.Message = fmt.Sprintf("Policy for %s reads %s, which Substrate's gateway does not send to Clovisor: enforced, the request would be refused.", d.Host, what)
+		s.recordContent(o.leaf, o.runCg, o.runID, cd)
+		return resp, nil
 	}
 	enc := ""
 	if hasBody && !o.content && len(o.models) == 0 {

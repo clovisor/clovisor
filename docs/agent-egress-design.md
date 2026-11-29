@@ -5751,13 +5751,18 @@ Found on the way:
 - **The sandbox pool's Workers fit 1 GiB, not 2.** Substrate's
   controller refused the golden snapshot ("the actor is larger than every
   eligible worker"); the e2e now stops at that error, not a timeout.
-- **Beside the gateway, audit mode refuses what needs a body.** The
-  receipt found it: a request that needs its body or MCP messages is
-  refused under an audit profile as under an enforcing one, where audit
-  mode promises nothing is blocked. Clovisor cannot record a would-deny
-  it cannot decide. Left as it is, and stated in the receipt and the
-  guide; passing such requests under audit, recorded as undecided, is
-  the alternative.
+- **Beside the gateway, audit mode refused what needs a body.** The
+  receipt found it: a request that needs its body or MCP messages was
+  refused under an audit profile as under an enforcing one, though audit
+  mode blocks nothing. Now it is decided by layer: an enforcing layer
+  that needs the body refuses it, naming the layer; if only audit layers
+  do, it passes, recorded under each as a would-deny, rule
+  `(needs the body)`, which is what enforcing it would do. An enforcing
+  clamp with no body rules does not change that. Audit asks already
+  passed. `TestSubstrateGatewayAudit` covers a content rule, a model
+  list and budget, and both clamps; refusing again, or counting the
+  enforcing clamp's content rule as audit, fails it. The receipt reads
+  `would deny` for those rows under audit.
 - **A partial timeline is not an ended one.** The e2e read the timeline
   of a run restored after the restart before the run ended, and found
   only the first half. It now waits for `ended_at`.

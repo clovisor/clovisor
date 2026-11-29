@@ -252,11 +252,13 @@ How it works:
   read: cleartext HTTP, and TLS it terminates (its `egress_tls_mitm`
   chain). TLS it relays unread (`tls_passthrough` rules) never reaches
   Clovisor, and neither do requests Substrate refused. Only request
-  headers are sent. A request whose policy needs its body (content
-  rules, a model list, a budget) or its responses (remote MCP) is
-  refused, as with a tunnel Clovisor cannot terminate. So is an ask
-  rule: the gateway waits 2s for Clovisor's answer. Rates count
-  requests. Response status is not recorded.
+  headers are sent. A request an enforcing profile needs the body of
+  (content rules, a model list, a budget) or the responses of (remote
+  MCP) is refused, as with a tunnel Clovisor cannot terminate. So is an
+  ask rule: the gateway waits 2s for Clovisor's answer. Under an audit
+  profile, both pass, recorded as the would-deny they are: enforced,
+  they would be refused. Rates count requests. Response status is not
+  recorded.
 - **Failing closed.** The gateway's filter does not fail open: with
   Clovisor down, Actors' requests are refused (`500`) until it is back,
   including the first moments after a restart, until the gateway has
@@ -2025,10 +2027,13 @@ Clovisor does with it beside the gateway:
 
 `limits.duration` ends the Actor's run, and its next request starts a
 new one: it bounds a run, not the Actor. An Actor no ceiling covers is
-reported as unprofiled. What is refused for want of its body is refused
-under an audit profile too: Clovisor cannot record what it would have
-decided. Write host, port, method and path rules; `agentctl explain`
-with the profile files alone shows a node's view instead.
+reported as unprofiled. Under an audit profile, the refused rows read
+`would deny`: those requests pass, and the run records a would-deny under
+the profile, rule `(needs the body)`, since enforced they would be
+refused for want of the body. An enforcing layer, such as a clamp, that
+needs the body still refuses. Write host, port, method and path rules;
+`agentctl explain` with the profile files alone shows a node's view
+instead.
 
 ### Restarts and upgrades
 
