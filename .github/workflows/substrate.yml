@@ -37,10 +37,6 @@ jobs:
     # allows two hours.
     timeout-minutes: 150
     env:
-      # Substrate's go.mod asks for Go 1.27 (its toolchain line), Clovisor's
-      # for 1.26: let go fetch the toolchain each asks for, as it does by
-      # default outside setup-go.
-      GOTOOLCHAIN: auto
       # Substrate builds with buildx; its envoy-dataplane (Rust) build is
       # cached in GitHub's cache, as Substrate's CI caches it.
       DOCKER_BUILD_FLAGS: >-
@@ -50,7 +46,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26.x"
+          # Substrate's go.mod needs Go 1.27; Clovisor builds with it too.
+          # (setup-go sets GOTOOLCHAIN=local, so go fetches no other.)
+          go-version: "1.27.x"
       - name: Free disk
         # The runner's preinstalled toolchains Substrate does not use.
         run: |
