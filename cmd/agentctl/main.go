@@ -50,6 +50,8 @@ func printUsage(code int) {
 	fmt.Println("                                    Draft a profile from recorded runs")
 	fmt.Println("  agentctl explain [--transparent off|audit|enforce] [--uprobes] profile.yaml...")
 	fmt.Println("                                    Compile profiles and print the enforcement receipt")
+	fmt.Println("  agentctl explain --actor ATESPACE/TEMPLATE policy-dir|files...")
+	fmt.Println("                                    The receipt for an ActorTemplate's Actors, beside Substrate's gateway")
 	fmt.Println("  agentctl check --profile p.yaml [--transparent [--udp-allow ip:port,...] [--quic]] (--all | run-id...)")
 	fmt.Println("                                    Replay recorded runs against a profile; exit 1 on violations")
 	fmt.Println("  agentctl pins [--all]             List MCP tools whose definitions changed since pinned")
@@ -1183,8 +1185,12 @@ func explainProfiles(argv []string) error {
 	platform := platformFlag(fs)
 	transparent := fs.String("transparent", "off", "the node's transparent mode: off, audit or enforce (Linux)")
 	uprobes := fs.Bool("uprobes", false, "the node agent runs with -uprobes (TLS plaintext for profiles that ask)")
+	actor := fs.String("actor", "", "ATESPACE/TEMPLATE: the receipt for an ActorTemplate's Actors, beside Agent Substrate's gateway")
 	if err := fs.Parse(argv); err != nil {
 		return err
+	}
+	if *actor != "" {
+		return explainActor(*actor, fs.Args())
 	}
 	if fs.NArg() == 0 {
 		return fmt.Errorf("give one or more profile files; pass every profile active on a node to see node-wide TLS posture")
@@ -1205,6 +1211,72 @@ func explainProfiles(argv []string) error {
 		return err
 	}
 	return c.WriteReceipt(os.Stdout)
+}
+
+// explainActor prints the receipt for an ActorTemplate (milestone 7.6):
+// the ceiling and profile its Actors get from the policy in paths (files,
+// or a policy directory), and where each rule is enforced beside Agent
+// Substrate's egress gateway.
+func explainActor(ref string, paths []string) error {
+	atespace, template, ok := strings.Cut(ref, "/")
+	if !ok || atespace == "" || template == "" || strings.Contains(template, "/") {
+		return fmt.Errorf("--actor is ATESPACE/TEMPLATE, not %q", ref)
+	}
+	if len(paths) == 0 {
+		return fmt.Errorf("give the policy: its directory, or its profile and ceiling files")
+	}
+	var files []string
+	for _, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
+			files = append(files, p)
+			continue
+		}
+		for _, pat := range []string{"*.yaml", "*.yml"} {
+			m, _ := filepath.Glob(filepath.Join(p, pat))
+			files = append(files, m...)
+		}
+	}
+	sort.Strings(files)
+	var profiles []*policy.AgentProfile
+	var ceilings []*policy.ProfileCeiling
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			return err
+		}
+		if policy.DocumentKind(data) == "ModelPrices" {
+			continue
+		}
+		p, c, err := policy.ParseDocument(data)
+		if err != nil {
+			return fmt.Errorf("%s: %w", f, err)
+		}
+		if p != nil {
+			profiles = append(profiles, p)
+		}
+		if c != nil {
+			ceilings = append(ceilings, c)
+		}
+	}
+	// As the node agent compiles with Substrate identity: no cgroups, no
+	// kernel, runs that are Actors.
+	noUsers := func(name string) (int, error) { return 0, fmt.Errorf("Actors have no uid or group (%s)", name) }
+	set, diags := policy.NewSet(policy.Options{Mode: policy.ExplicitProxy, Actors: true}, profiles, ceilings, noUsers, noUsers)
+	if len(diags) > 0 {
+		for _, d := range diags {
+			fmt.Fprintf(os.Stderr, "error: %v\n", d)
+		}
+		return fmt.Errorf("%d compile error(s)", len(diags))
+	}
+	r, err := set.ResolveActor(atespace, template)
+	if err != nil {
+		return err
+	}
+	return r.Write(os.Stdout)
 }
 
 // errViolations makes agentctl check exit 1 without an error message.

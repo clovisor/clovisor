@@ -2006,11 +2006,29 @@ kubectl -n clovisor-system create configmap clovisor-policy --from-file=policy/ 
 kubectl -n clovisor-system rollout restart deployment/clovisor
 ```
 
-Check a policy before applying it: `agentctl explain policy/*.yaml`
-prints each rule's enforcement point. Beside the gateway, Clovisor sees
-request headers only. A rule that needs a body (content rules, model
-lists, budgets), or a response (remote MCP), refuses the requests it
-covers, as does an ask rule. Write host, port, method and path rules.
+Check a policy before applying it, per ActorTemplate:
+
+```sh
+agentctl explain --actor ate-demo-sandbox/codex policy/
+```
+
+prints the receipt for that template's Actors: the ceiling that covers
+them and why, the profile they get, and, for each of its rules, what
+Clovisor does with it beside the gateway:
+
+| Beside the gateway | Rules |
+|---|---|
+| Clovisor, on request headers | host and dialed port, method and path; deny messages; the egress default; rate limits and `connections_per_min`, counted per request |
+| refused with a body | model lists and budgets: a request with a body is refused, one without is decided by its headers |
+| refused | ask rules and mode ask (the gateway waits 2s for an answer); content rules (requests with a body to the hosts they cover); remote MCP servers |
+| not enforced | exec, unix, udp, icmp, `egress_bytes`, TLS plaintext capture, and MCP servers behind the local gateway: they need the node's kernel or its MCP gateway |
+
+`limits.duration` ends the Actor's run, and its next request starts a
+new one: it bounds a run, not the Actor. An Actor no ceiling covers is
+reported as unprofiled. What is refused for want of its body is refused
+under an audit profile too: Clovisor cannot record what it would have
+decided. Write host, port, method and path rules; `agentctl explain`
+with the profile files alone shows a node's view instead.
 
 ### Restarts and upgrades
 

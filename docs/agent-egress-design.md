@@ -5500,7 +5500,7 @@ Still to do:
 - MCP and tool policy for Actors' remote MCP, which needs bodies and
   responses, and the MCP gateway for Actors;
 - the enforcement receipt for an ActorTemplate (`agentctl explain` by
-  atespace and template).
+  atespace and template) (done in 7.6).
 
 #### 7.5 status (2026-11-28)
 
@@ -5680,6 +5680,15 @@ Implemented:
   the e2e. Image builds now use `docker buildx build --push`, which
   works with any builder, including CI's container builder with
   GitHub's cache.
+- **The ActorTemplate receipt** (`agentctl explain --actor
+  ATESPACE/TEMPLATE <policy>`): the ceiling an Actor of the template
+  gets, and why; its profile; and each rule's place beside Substrate's
+  gateway: decided on request headers, refused with a body (model lists,
+  budgets), refused (ask, content rules, remote MCP), or not enforced
+  (exec, unix, udp, icmp, `egress_bytes`, the local MCP gateway). It
+  also says Substrate's EgressPolicy decides first and passthrough TLS
+  is never seen. `TestActorReceipt` covers a rule of each kind, the
+  template's and the atespace's ceilings, and no ceiling.
 - **Operator guide §17,** Kubernetes with Agent Substrate: the pieces,
   install order, policy changes, restarts and upgrades, monitoring,
   agents as Actors, removal.
@@ -5742,6 +5751,13 @@ Found on the way:
 - **The sandbox pool's Workers fit 1 GiB, not 2.** Substrate's
   controller refused the golden snapshot ("the actor is larger than every
   eligible worker"); the e2e now stops at that error, not a timeout.
+- **Beside the gateway, audit mode refuses what needs a body.** The
+  receipt found it: a request that needs its body or MCP messages is
+  refused under an audit profile as under an enforcing one, where audit
+  mode promises nothing is blocked. Clovisor cannot record a would-deny
+  it cannot decide. Left as it is, and stated in the receipt and the
+  guide; passing such requests under audit, recorded as undecided, is
+  the alternative.
 - **A partial timeline is not an ended one.** The e2e read the timeline
   of a run restored after the restart before the run ended, and found
   only the first half. It now waits for `ended_at`.
@@ -5750,7 +5766,7 @@ Still to do:
 - the CI workflow has not run yet;
 - more than one replica, with runs shared or sticky by Actor;
 - what 7.4 and 7.5 left: bodies and responses from Substrate's hook, the
-  MCP gateway for Actors, the ActorTemplate receipt, more syscalls in the
+  MCP gateway for Actors, more syscalls in the
   sandbox audit, and the upstream asks;
 - the `LICENSE` file.
 
