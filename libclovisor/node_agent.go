@@ -34,6 +34,7 @@ type NodeAgent struct {
 	recorder   *RunRecorder
 	api        *RunAPIServer
 	extproc    *ExtProcServer
+	relayXP    *ExtProcServer // the relay's ext_proc (milestone 8.1)
 	proxyOpts  *NodeAgentOptions
 	ca         *NodeCA
 	terminated []string // patterns in the bootstrap last written
@@ -75,6 +76,8 @@ type NodeAgentOptions struct {
 	Identity string
 	// Gateway is the ext_proc listener for Substrate's gateway.
 	Gateway GatewayTLS
+	// Relay, with Substrate identity, is the relay (milestone 8.1).
+	Relay RelayOptions
 	// Sandbox, with Substrate identity, takes the sandbox sinks' points
 	// (milestone 7.5). Files left empty are the Gateway's; Peers defaults
 	// to SandboxSinkPeer.
@@ -480,6 +483,18 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 		}
 		fmt.Printf("substrate: ext_proc for Substrate's egress gateway on %s (TLS; clients %v)\n", opts.Gateway.Addr, peers)
 	}
+	var rx *ExtProcServer
+	if opts.Relay.Listen.IsValid() {
+		if !gateway {
+			return nil, fmt.Errorf("the relay (-relay-listen) needs Substrate identity: its requests come through Substrate's gateway")
+		}
+		var err error
+		if rx, err = startRelay(&opts, api, xp, httpEvents); err != nil {
+			api.Close()
+			closeAudit()
+			return nil, err
+		}
+	}
 	var sandbox *SandboxReceiver
 	if opts.Sandbox.Addr.IsValid() {
 		if !gateway {
@@ -533,6 +548,7 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 		recorder:   recorder,
 		api:        api,
 		extproc:    xp,
+		relayXP:    rx,
 		httpEvents: httpEvents,
 		policyDir:  opts.PolicyDir,
 		deployment: t.DeploymentMode(),
@@ -612,6 +628,9 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 	if xp != nil {
 		xp.Rates = buckets
 	}
+	if rx != nil {
+		rx.Rates = buckets
+	}
 	var bc byteCounter
 	if r := audit.reader; r != nil && !credential {
 		bc = r
@@ -621,6 +640,9 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 		// Budgets (milestone 5.4) share the counter store.
 		xp.Budgets = NewBudgetLedger(api, store)
 		na.limiter.Ledger = xp.Budgets
+	}
+	if rx != nil {
+		rx.Budgets = xp.Budgets
 	}
 	api.OnRunStart, api.OnRunEnd = na.limiter.RunStarted, na.limiter.RunEnded
 	if xp != nil || gw != nil {
@@ -637,6 +659,9 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 		api.Asks = asks
 		if xp != nil {
 			xp.Asks = asks
+		}
+		if rx != nil {
+			rx.Asks = asks
 		}
 		if gw != nil {
 			gw.Asks = asks
@@ -879,6 +904,9 @@ func (na *NodeAgent) Stop() error {
 	if na.extproc != nil {
 		na.extproc.Close()
 	}
+	if na.relayXP != nil {
+		na.relayXP.Close()
+	}
 	if na.sandbox != nil {
 		na.sandbox.Close()
 	}
@@ -939,6 +967,13 @@ func (na *NodeAgent) Run() error {
 		go func() {
 			if err := na.extproc.Serve(); err != nil {
 				fmt.Fprintf(os.Stderr, "ext_proc: %v\n", err)
+			}
+		}()
+	}
+	if na.relayXP != nil {
+		go func() {
+			if err := na.relayXP.Serve(); err != nil {
+				fmt.Fprintf(os.Stderr, "relay ext_proc: %v\n", err)
 			}
 		}()
 	}

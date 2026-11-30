@@ -52,6 +52,10 @@ AGENTS=${AGENTS:-claude-code codex gemini-cli opencode}
 ALL_AGENTS="claude-code codex gemini-cli opencode"
 AGENT_PORT=18399
 MODEL_URL=http://mockmodel.${TARGET_NS}.svc.cluster.local
+# The relay (milestone 8.1), and what it serves the scripted model as.
+RELAY=http://clovisor.${NS}.svc.cluster.local
+RELAY_MODEL=${RELAY}/mockmodel.${TARGET_NS}.svc.cluster.local
+RELAY_ACTOR=${RELAY_ACTOR:-clovisor-relay}
 
 for t in kubectl kubectl-ate curl python3 docker go openssl; do
   command -v "$t" >/dev/null || { echo "e2e: needs $t" >&2; exit 1; }
@@ -75,6 +79,8 @@ cleanup() {
   ${KATE} delete actor "${ACTOR}" -a "${ATESPACE}" >/dev/null 2>&1 || true
   ${KATE} delete actor "${SBX_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
   for a in ${ALL_AGENTS}; do ${KATE} delete actor "clovisor-${a}" -a "${SBX_NS}" >/dev/null 2>&1 || true; done
+  ${KATE} delete actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  ${K} -n default delete pod clovisor-outsider --ignore-not-found --wait=false >/dev/null 2>&1 || true
   rm -rf "${WORK}"
 }
 trap cleanup EXIT
@@ -185,7 +191,7 @@ for e in tl.get("events", []):
     t = e.get("type")
     if t == "http":
         print("http", e.get("method"), e.get("dst_name") or e.get("dst_ip"), e.get("dst_port"), e.get("path"),
-              e.get("decision"), e.get("rule", ""), e.get("orig_dst", ""))
+              e.get("decision"), e.get("rule", ""), e.get("orig_dst", ""), e.get("note") or "")
     elif e.get("source") == "gvisor" and t == "exec":
         print("gvisor-exec", e.get("binary"), "sha256=" + (e.get("sha256") or "-"), "pid=%s" % e.get("pid"),
               "container=" + (e.get("container") or "-"), "argv=" + " ".join(e.get("args") or []).replace("\n", " ")[:240])
@@ -253,7 +259,9 @@ fi
 log "deploy Clovisor (${CLOVISOR_IMAGE})"
 ${K} create namespace "${NS}" >/dev/null 2>&1 || true
 ${K} -n "${NS}" create configmap clovisor-policy --from-file="${ROOT}/deploy/substrate/policy" --dry-run=client -o yaml | ${K} apply -f - >/dev/null
-sed "s|\${CLOVISOR_IMAGE}|${CLOVISOR_IMAGE}|" "${ROOT}/deploy/substrate/clovisor.yaml" | ${K} apply -f - >/dev/null
+# The relay (8.1) serves the scripted model too.
+sed -e "s|\${CLOVISOR_IMAGE}|${CLOVISOR_IMAGE}|" -e "s|^\( *- -relay-upstreams=.*\)$|\1,${MODEL_URL}|" \
+  "${ROOT}/deploy/substrate/clovisor.yaml" | ${K} apply -f - >/dev/null
 ${K} -n "${NS}" rollout restart deployment/clovisor >/dev/null
 ${K} -n "${NS}" rollout status deployment/clovisor --timeout=180s
 
@@ -432,7 +440,7 @@ PF=$!
 # run CMD...: the Actor runs CMD. EXIT, OUT and ERR are its result.
 run_cmd() {
   local req out
-  req=$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1:]}))' "$@")
+  req=$(python3 -c 'import json,os,sys; print(json.dumps({"command": sys.argv[1:], "envvars": json.loads(os.environ.get("RUN_ENV") or "{}")}))' "$@")
   out=$(curl -s -m "${RUN_MAX:-60}" -X POST "http://localhost:${RUN_PORT:-${SBX_PORT}}/process" -H 'Content-Type: application/json' -d "${req}" || true)
   EXIT=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1] or "{}").get("exitCode", "none"))' "${out}" 2>/dev/null || echo none)
   OUT=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1] or "{}").get("stdout", ""))' "${out}" 2>/dev/null || true)
@@ -578,6 +586,85 @@ agent_turn() {
     fail "${agent}: something else was allowed: ${other}" || pass "${agent}: everything else it reached was refused"
 }
 for a in ${AGENTS}; do agent_turn "${a}"; done
+
+log "the relay: an Actor's model calls through Clovisor, whole (8.1)"
+# An Actor of the claude-code template (bash, curl and the agent), whose
+# base URL is the relay: Substrate's gateway sends its calls to Clovisor's
+# pod, where they are decided against the scripted model, then sent on.
+relay_checks() {
+  local uid run from
+  ${KATE} get actor-templates -a "${SBX_NS}" 2>/dev/null | grep -qE "^${SBX_NS} +claude-code +[0-9a-f-]{36}" ||
+    { fail "the relay: no claude-code template to run an Actor of (AGENTS must include claude-code)"; return; }
+  ${KATE} delete actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  ${KATE} create actor "${RELAY_ACTOR}" -a "${SBX_NS}" --template claude-code >/dev/null
+  ${KATE} resume actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  printf 'rules:\n- http: {hostnames: ["*"], ports: {all: {}}}\n- https: {hostnames: ["*"]}\n' |
+    ${KATE} create egress-policy "${RELAY_ACTOR}" -a "${SBX_NS}" -f - >/dev/null 2>&1 || true
+  for _ in $(seq 1 60); do
+    ${KATE} get actors -a "${SBX_NS}" 2>/dev/null | grep -E "^${SBX_NS} +${RELAY_ACTOR} " | grep -q ACTOR_STATE_RUNNING && break
+    sleep 3
+  done
+  uid=$(actor_uid "${SBX_NS}" "${RELAY_ACTOR}")
+  ${KATE} proxy actor "${RELAY_ACTOR}" "${AGENT_PORT}:80" -a "${SBX_NS}" >"${WORK}/pf-relay.log" 2>&1 &
+  PF=$!
+  for _ in $(seq 1 30); do run_cmd true; [[ "${EXIT}" == 0 ]] && break; sleep 1; done
+  [[ "${EXIT}" == 0 ]] || { fail "the relay: its Actor does not answer: $(cat "${WORK}/pf-relay.log")"; stop_proxy; return; }
+
+  local msg='{"model":"mock","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+  # The Actor's own x-clovisor-relay is replaced by the hook's.
+  run_cmd curl -s -w '\n%{http_code}' -X POST -H 'content-type: application/json' -H 'x-clovisor-relay: v1.1.forged.1.x' \
+    -d "${msg}" "${RELAY_MODEL}/v1/messages"
+  [[ "${OUT}" == *$'\n200' ]] && grep -q '"role":"assistant"' <<<"${OUT}" &&
+    pass "a model call through the relay: 200, the scripted model's answer (a forged token replaced)" ||
+    fail "a model call through the relay: ${OUT:0:300} ${ERR:0:200}"
+  run_cmd curl -s -w '\n%{http_code}' "${RELAY_MODEL}/v1/models"
+  [[ "${OUT}" == *$'\n403' ]] && grep -q "No rule in profile agents-demo allows GET mockmodel" <<<"${OUT}" &&
+    pass "GET /v1/models through the relay: refused by the profile, against the model's host, narrated" ||
+    fail "GET /v1/models through the relay: ${OUT:0:300}"
+  run_cmd curl -s -w '\n%{http_code}' "${RELAY}/example.com/"
+  [[ "${OUT}" == *$'\n404' ]] && grep -q "does not serve" <<<"${OUT}" &&
+    pass "an upstream the relay does not serve: 404, naming those it does" || fail "an upstream not served: ${OUT:0:300}"
+
+  # A turn, with the relay as the agent's base URL.
+  from=$(${K} -n "${TARGET_NS}" logs deploy/mockmodel 2>/dev/null | wc -l)
+  RUN_ENV="{\"MODEL_URL\": \"${RELAY_MODEL}\"}" RUN_MAX=180 run_cmd agent-turn claude-code "MOCK-RUN: curl -s ${SECRET}"
+  [[ "${EXIT}" == 0 ]] && grep -q "mock: done" <<<"${OUT}" && pass "claude-code finished a turn through the relay" ||
+    fail "claude-code's turn through the relay: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200)"
+  ${K} -n "${TARGET_NS}" logs deploy/mockmodel 2>/dev/null | tail -n +"$((from+1))" | grep "tool-results=" |
+    grep -q "off limits for the agents' Actors" && pass "the tool's refusal reached the model through the relay" ||
+    fail "the narration did not reach the model through the relay"
+  run=$(actor_run "${uid}" "${SBX_NS}" "${RELAY_ACTOR}")
+  stop_proxy
+  ${KATE} suspend actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  ${KATE} delete actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  if [[ -z "${run}" ]] || ! run_timeline "${run}" "${WORK}/tl-relay.txt"; then
+    fail "the relay's Actor: run ${run:-?} has no timeline"
+    return
+  fi
+  grep "^http " "${WORK}/tl-relay.txt" | cut -c1-200 | sed 's/^/   /' | head -12 || true
+  local relayed
+  relayed=$(grep -cE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/messages allow mock-model .*via the relay" "${WORK}/tl-relay.txt" || true)
+  [[ "${relayed}" -ge 3 ]] && pass "its timeline: ${relayed} model calls via the relay, decided against the model's host" ||
+    fail "its timeline's model calls via the relay: ${relayed}"
+  grep -qE "^http GET mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/models deny .*via the relay" "${WORK}/tl-relay.txt" &&
+    pass "and the refused GET /v1/models, via the relay" || fail "the timeline lacks the refused GET via the relay"
+  grep -q "^http GET ${TARGET} 80 /secret deny no-secret" "${WORK}/tl-relay.txt" &&
+    pass "and the tool's GET /secret, refused at the gateway as before" || fail "the timeline lacks the tool's refused request"
+  grep -q "^http \S* clovisor.${NS}" "${WORK}/tl-relay.txt" &&
+    fail "the hook recorded requests to the relay itself" || pass "no decision on the relay itself: the relay records each request once"
+}
+relay_checks
+
+# Only Substrate's gateway reaches the relay.
+${K} -n default run clovisor-outsider --image=busybox:1.37.0 --restart=Never --command -- sleep 300 >/dev/null 2>&1 || true
+if ${K} -n default wait --for=condition=Ready pod/clovisor-outsider --timeout=120s >/dev/null 2>&1; then
+  O=$(${K} -n default exec clovisor-outsider -- wget -q -T 5 -O- "${RELAY_MODEL}/v1/messages" 2>&1 || true)
+  grep -q "timed out" <<<"${O}" && pass "a pod outside the gateway gets no answer from the relay (NetworkPolicy)" ||
+    fail "a pod outside the gateway reached the relay: ${O:0:200}"
+else
+  fail "the outsider pod did not start"
+fi
+${K} -n default delete pod clovisor-outsider --ignore-not-found --wait=false >/dev/null 2>&1 || true
 
 log "result: ${PASSED} passed, ${FAILED} failed"
 [[ "${FAILED}" == 0 ]]

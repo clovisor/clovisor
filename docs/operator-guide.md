@@ -1807,7 +1807,18 @@ It checks:
     the tool's refused GET; the sandbox's exec of the agent, by the
     SHA-256 of the binary built into the image (Gemini CLI: Alpine's
     `node`); and the tool's `curl`, with its argv;
-  - anything else it reached was refused.
+  - anything else it reached was refused;
+- the relay (§17 The relay), from an Actor of the `claude-code`
+  template, with the scripted model among its upstreams:
+  - a model call through it gets the model's answer, with a forged
+    `x-clovisor-relay` from the Actor replaced by the hook's;
+  - `GET /v1/models` is refused by the profile, against the model's
+    host, and narrated; an upstream it does not serve gets `404`;
+  - a Claude Code turn with the relay as its base URL finishes, and its
+    tool's refusal reaches the model;
+  - the timeline holds its model calls, marked `via the relay`, and no
+    decision on the relay itself;
+  - a pod outside the gateway gets no answer from the relay.
 
 `substrate-clean` also puts the sandbox pool back on Substrate's image,
 before the sink goes, and deletes the agents' ActorTemplates.
@@ -1970,7 +1981,7 @@ section is how to run them.
 
 | Piece | Manifest | Runs as | Needs |
 |---|---|---|---|
-| Clovisor | `deploy/substrate/clovisor.yaml`: Deployment (1 replica, `Recreate`), Service (9443 gateway, 9444 sinks), PVC `clovisor-state` | uid 65532, no capabilities, read-only root | the gateway hook; a viewer grant in Substrate; the namespace label `ate.dev/api-access: "true"` |
+| Clovisor | `deploy/substrate/clovisor.yaml`: Deployment (1 replica, `Recreate`) with the node agent and the relay's Envoy (`envoyproxy/envoy:v1.39.5`), Service (9443 gateway, 9444 sinks, 80 relay), NetworkPolicy (the relay from the gateway only), PVC `clovisor-state` | uid 65532, no capabilities, read-only root | the gateway hook; a viewer grant in Substrate; the namespace label `ate.dev/api-access: "true"` |
 | Sandbox sinks (optional) | `deploy/substrate/sandbox-audit.yaml`: DaemonSet on every node | root, no capabilities, `hostPID` | a derived worker image per audited pool |
 | Policy | ConfigMap `clovisor-policy` from a directory of profiles and ceilings | read-only mount | |
 
@@ -2034,6 +2045,77 @@ refused for want of the body. An enforcing layer, such as a clamp, that
 needs the body still refuses. Write host, port, method and path rules;
 `agentctl explain` with the profile files alone shows a node's view
 instead.
+
+### The relay
+
+Beside the gateway, Clovisor sees request headers only, so what a
+profile needs a body, a response or a person for is refused (the table
+above). The relay (milestone 8.1) is how an Actor's model and MCP calls
+reach Clovisor whole. The agent's base URL names it, with the upstream's
+host first in the path:
+
+```
+http://clovisor.clovisor-system.svc.cluster.local/<upstream host>/<path>
+```
+
+Substrate's gateway sends such a request, on its cleartext chain, to an
+Envoy in Clovisor's pod. The gateway's hook verifies the Actor as for any
+request, removes every `x-clovisor-` header the Actor sent, and signs the
+Actor's run into the request (`x-clovisor-relay`: an HMAC over the run,
+the method, the authority and the path, good for 30 seconds). The
+relay's ext_proc takes the run from that signature alone. It decides the
+request against the upstream the path names, as explicit mode does on a
+node: method and path, bodies, responses, held asks. It then calls the
+upstream, over TLS, checking its certificate against the public roots in
+Envoy's image.
+
+| Agent | Its base URL, for the relay |
+|---|---|
+| Claude Code | `ANTHROPIC_BASE_URL=http://clovisor.clovisor-system.svc.cluster.local/api.anthropic.com` |
+| Codex | `base_url = "http://clovisor.clovisor-system.svc.cluster.local/api.openai.com/v1"` in its provider |
+| Gemini CLI | `GOOGLE_GEMINI_BASE_URL=http://clovisor.clovisor-system.svc.cluster.local/generativelanguage.googleapis.com` |
+| OpenCode | the provider's `baseURL`, as Codex's |
+
+All four kept the path prefix in tests (the 8.0 spikes; §16 runs Claude
+Code through the relay). What an agent sends to its base URL besides
+model calls, such as Claude Code's `HEAD /api/hello`, goes through the
+relay too, decided by the profile.
+
+To set it up:
+- **Upstreams.** `-relay-upstreams` lists what the relay serves:
+  `host` or `https://host[:port]` for TLS, `http://host[:port]` for
+  cleartext in the cluster. `clovisor.yaml` lists Anthropic's, OpenAI's
+  and Google's model APIs. A host not listed gets `404`, naming those that
+  are.
+- **Substrate's EgressPolicy** for the Actor allows `http` to
+  `clovisor.clovisor-system.svc.cluster.local`. The relay must stay plain
+  HTTP: on its terminated chain, the gateway checks an upstream's
+  certificate against the public roots, and refuses one from a cluster
+  CA (8.0).
+- **Profiles** are written for the upstream's host, as for any other
+  request. No rule names the relay itself, and the hook records nothing
+  for a request to it: the relay records each one once, in the Actor's
+  run, marked `via the relay`.
+- **Only the gateway can reach the relay.** The NetworkPolicy in
+  `clovisor.yaml` admits only `atenet-egress` pods to it. A request
+  without a valid signature is refused (`403`, logged, in no run).
+
+What it changes:
+- **Substrate no longer sees the model's host.** Its record of the
+  Actor's egress shows the relay, and its credential injection does not
+  apply to what goes through it. The relay, not the gateway, dials the
+  model.
+- **Clovisor's pod makes egress of its own**, to the upstreams the relay
+  serves. Restrict it with an egress NetworkPolicy for your cluster.
+- **Clovisor is in the data path** of what goes through the relay: with
+  the pod down, those calls fail, not only their decisions. It fails
+  closed, as beside the gateway.
+- **The receipt does not know the relay yet.** `agentctl explain --actor`
+  still lists body rules as refused beside the gateway; through the
+  relay they are decided as on a node (milestone 8.2).
+- **One replica.** The signing key is the process's own unless
+  `-relay-key` names a file of 32 bytes or more, which replicas would
+  share (milestone 8.4).
 
 ### Restarts and upgrades
 

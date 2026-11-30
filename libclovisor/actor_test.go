@@ -251,6 +251,12 @@ func TestSubstrateDirectory(t *testing.T) {
 	if _, err := dir.Actor(ctx, ActorRef{"team", "gone"}, 0); !errors.Is(err, ErrActorNotFound) {
 		t.Errorf("missing Actor: %v", err)
 	}
+	// That an Actor does not exist is not cached: one created under its
+	// name a moment later is found.
+	f.set(ActorInfo{ActorRef: ActorRef{"team", "gone"}, UID: "u-new", State: "RUNNING"})
+	if a, err := dir.Actor(ctx, ActorRef{"team", "gone"}, time.Hour); err != nil || a.UID != "u-new" {
+		t.Errorf("an Actor created after a NotFound: %+v %v", a, err)
+	}
 	f.mu.Lock()
 	f.fail = true
 	f.mu.Unlock()

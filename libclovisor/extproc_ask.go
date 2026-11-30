@@ -179,5 +179,12 @@ func httpNote(d HTTPData) string {
 		}
 		n = q
 	}
+	if d.Relay {
+		if n != "" {
+			n = "via the relay; " + n
+		} else {
+			n = "via the relay"
+		}
+	}
 	return n
 }

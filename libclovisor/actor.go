@@ -159,7 +159,11 @@ func DialSubstrate(o SubstrateOptions) (ActorDirectory, error) {
 
 func (d *substrateDirectory) Actor(ctx context.Context, ref ActorRef, maxAge time.Duration) (ActorInfo, error) {
 	d.mu.Lock()
-	if c, ok := d.cache[ref]; ok && time.Since(c.at) < maxAge {
+	// Only an Actor that exists is answered from the cache. That none
+	// does is asked again each time: an Actor deleted and created again
+	// under its name exists at once, and a request from it must not get
+	// the deleted one's answer (milestone 8.1's e2e found the race).
+	if c, ok := d.cache[ref]; ok && c.err == nil && time.Since(c.at) < maxAge {
 		d.mu.Unlock()
 		return c.info, c.err
 	}
@@ -181,7 +185,12 @@ func (d *substrateDirectory) Actor(ctx context.Context, ref ActorRef, maxAge tim
 		}
 	}
 	d.mu.Lock()
-	d.cache[ref] = cachedActor{info: info, err: err, at: time.Now()}
+	if err != nil {
+		delete(d.cache, ref)
+		d.mu.Unlock()
+		return info, err
+	}
+	d.cache[ref] = cachedActor{info: info, at: time.Now()}
 	if len(d.cache) > 10000 {
 		for k, c := range d.cache {
 			if time.Since(c.at) >= InnerActorMaxAge {

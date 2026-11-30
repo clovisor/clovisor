@@ -76,13 +76,16 @@ func ClientDirs() Dirs {
 func (d Dirs) APISocket() string     { return filepath.Join(d.Runtime, "agent.sock") }
 func (d Dirs) ExtProcSocket() string { return filepath.Join(d.Runtime, "extproc.sock") }
 func (d Dirs) EnvoyDir() string      { return filepath.Join(d.Runtime, "envoy") }
-func (d Dirs) EnvoyConfig() string   { return filepath.Join(d.Runtime, "envoy.json") }
-func (d Dirs) TrustBundle() string   { return filepath.Join(d.Runtime, "ca-bundle.pem") }
-func (d Dirs) NodeCACert() string    { return filepath.Join(d.Runtime, "ca.crt") }
-func (d Dirs) CADir() string         { return filepath.Join(d.State, "ca") }
-func (d Dirs) Pins() string          { return filepath.Join(d.State, "mcp-pins.json") }
-func (d Dirs) Runs() string          { return filepath.Join(d.State, "runs") }
-func (d Dirs) Counters() string      { return filepath.Join(d.State, "counters.json") }
+
+// RelayDir holds the relay's Envoy bootstrap and sockets (milestone 8.1).
+func (d Dirs) RelayDir() string    { return filepath.Join(d.Runtime, "relay") }
+func (d Dirs) EnvoyConfig() string { return filepath.Join(d.Runtime, "envoy.json") }
+func (d Dirs) TrustBundle() string { return filepath.Join(d.Runtime, "ca-bundle.pem") }
+func (d Dirs) NodeCACert() string  { return filepath.Join(d.Runtime, "ca.crt") }
+func (d Dirs) CADir() string       { return filepath.Join(d.State, "ca") }
+func (d Dirs) Pins() string        { return filepath.Join(d.State, "mcp-pins.json") }
+func (d Dirs) Runs() string        { return filepath.Join(d.State, "runs") }
+func (d Dirs) Counters() string    { return filepath.Join(d.State, "counters.json") }
 
 // Grants is where live runs' grants are kept across restarts (6.1).
 func (d Dirs) Grants() string { return filepath.Join(d.State, "grants.json") }

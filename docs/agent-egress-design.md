@@ -136,6 +136,7 @@ place:
 |---|---|
 | Spike: a header from Clovisor's hook cannot steer Substrate's gateway, which fixes the dial before the hook runs, but it reaches the upstream the Actor dialed, replacing one the Actor forged. Phase 8 planned around a relay in the Clovisor pod: the agents' base URLs name it, the hook signs the Actor's run into each request, and Clovisor's `ext_proc` sees bodies, responses and MCP messages there. | [Phase 8 plan](#phase-8-plan-2026-11-30) |
 | 8.0 spikes: through the gateway to a relay in the cluster, the hook's run header arrives (replacing a forged one, though other `x-clovisor-*` headers pass), bodies arrive whole (8 MB), streams are not buffered, requests are held for 130 s, and only the gateway can reach the relay. A relay with its own certificate fails the gateway's check. All four agents ran a turn with the relay as their base URL. | [8.0 spike results](#80-spike-results-2026-11-30) |
+| 8.1 the relay: an Envoy in Clovisor's pod, named by an Actor's base URL. The gateway's hook verifies the Actor, strips its `x-clovisor-*` headers and signs its run into the request (HMAC over run, method, authority, path; 30 s); the relay's ext_proc takes the run from that alone and decides the request against the upstream the path names, as explicit mode on a node, then routes it there. Recorded once, `via the relay`. Found: a cached NotFound refused an Actor created again under a deleted one's name; no longer cached. | [8.1 status](#81-status-2026-11-30) |
 
 ---
 
@@ -5949,6 +5950,110 @@ Findings that change the plan:
   plain HTTP. 8.2 keeps held asks.
 - **The base URLs work as planned,** with a path prefix naming the
   upstream, for all four agents.
+
+#### 8.1 status (2026-11-30)
+
+Implemented:
+- **The relay** (`libclovisor/relay.go`): with `-relay-listen`, the node
+  agent in Substrate identity writes a bootstrap for an Envoy in its pod
+  (`<runtime-dir>/relay/envoy.json`) and serves that Envoy a second
+  ext_proc, on a unix socket in the directory they share.
+  - Actors reach it as
+    `http://clovisor.clovisor-system.svc.cluster.local/<host>/<path>`,
+    through the gateway's cleartext chain.
+  - `-relay-upstreams` lists the hosts it serves: TLS by default, checked
+    against Envoy's public roots, or cleartext (`http://`) for upstreams
+    in the cluster.
+- **The hook signs, the relay verifies.** For a request whose dialed
+  name and port are the relay's, the hook verifies the Actor as for any
+  request, removes every `x-clovisor-*` header the Actor sent, sets
+  `x-clovisor-relay`, and records nothing. The token is an HMAC-SHA256
+  over the run (its id and synthetic cgroup id), a timestamp, and the
+  request's method, authority and path, good for 30 s. The key is the
+  process's own, or a file shared by replicas (`-relay-key`, for 8.4).
+- **The relay's ext_proc** takes the run from the token alone, refusing
+  one that is missing, forged, stale, for another request, or for a run
+  that has ended (`403`, logged, in no run). It decides the request
+  against the upstream the path names, as explicit mode does on a node.
+  It sets the upstream's `:authority` and the path without the prefix,
+  and a header picking the TLS or cleartext forward proxy, then has Envoy
+  route the request again. An upstream not served gets `404`, naming
+  those that are.
+- **Recorded once,** in the Actor's run, against the upstream, marked
+  `via the relay` (`HTTPData.Relay`). Requests through the relay count
+  against rates as requests, not connections, as beside the gateway.
+- **The relay's Envoy** (1.39.5, as on a node) has one plain HTTP
+  listener, ext_proc with routing mutations allowed and mode overrides
+  (bodies, responses), routes with no timeout (streams, held asks), and
+  the headers removed before the upstream: the token, the routing
+  header, and Clovisor's own.
+- **`clovisor.yaml`:** the Envoy container, on the bootstrap the node
+  agent writes; Service port 80; a NetworkPolicy admitting only
+  `atenet-egress` pods to the relay (ext_proc and the sandbox points
+  stay mTLS, open to any client). `-relay-upstreams` lists Anthropic's,
+  OpenAI's and Google's model APIs; the e2e adds the scripted model.
+
+Tests:
+- `TestRelayToken`: a token verifies for its request, and not for
+  another path, method or run, a forged or malformed one, a stale one,
+  or another key's. Replicas sharing a key file verify each other's; a
+  short key is refused.
+- `TestRelay`, the hook and the relay's ext_proc on one run API:
+  - the hook passes a request to the relay with the Actor's
+    `x-clovisor-*` headers gone and its own token, and records nothing.
+    The relay's name on another dialed port is decided as usual;
+  - at the relay, an allowed model call is routed to its upstream
+    (authority, path, scheme, route cleared), with the token removed.
+    Content rules covering it hold the body, where beside the gateway
+    they refuse it. It is recorded once, against the upstream, `via the
+    relay`;
+  - a cleartext upstream keeps its query string; a path the profile
+    refuses gets its narrated `403`, in the run; an upstream not served
+    gets `404`;
+  - no token, a forged one, or another request's: `403`, in no run. A
+    token for a run that has ended: `403`.
+- Mutation checks: the hook not removing headers, the relay not routing,
+  and no signature check each fail `TestRelay`.
+- `TestRelayBootstrap`, and Envoy 1.39.5 `--mode validate` on the
+  rendered bootstrap.
+- `make substrate-e2e` on kind (arm64). With all four agents, every
+  relay check and every agent check passed; 5 checks failed, all from
+  the race below. With the fix, and Claude Code alone (the disk could not
+  hold the four images again), 56 of 56 passed. The 10 new checks:
+  - a model call through the relay got the scripted model's answer, a
+    forged token from the Actor replaced;
+  - `GET /v1/models` through it was refused by the profile, against the
+    model's host, narrated; an upstream not served got `404`;
+  - a Claude Code turn with the relay as its base URL finished, and its
+    tool's refusal reached the model;
+  - the timeline holds its three model calls, `via the relay`, the
+    refused GET, the tool's refusal at the gateway as before, and no
+    decision on the relay itself;
+  - a pod outside the gateway got no answer from the relay.
+
+Found on the way:
+- **A deleted Actor's "not found" outlived it.** Clovisor cached
+  Substrate's answers for 2 s, NotFound included. A request still
+  arriving as an Actor being deleted cached its NotFound, and an Actor
+  created again under the name a second later was refused as not
+  existing. Two of three e2e runs hit it once the relay was added
+  (seven of seven had not before), with the new Actor's first request
+  inside the 2 s. NotFound is no longer cached; `TestSubstrateDirectory`
+  covers it, and fails with the old cache.
+- **Disk.** A full e2e builds the four agent images again, each run:
+  about 4 GB of build cache, and their layers in the kind node. One run
+  filled the disk, and two templates' snapshots were never taken.
+  `docker builder prune` and `crictl rmi --prune` in the node reclaimed
+  it.
+
+Still to do:
+- 8.2: content rules, model lists, budgets and held asks through the
+  relay, tested end to end; the receipt's placements for relayed
+  upstreams;
+- 8.3: remote MCP through the relay;
+- 8.4: replicas, with the key shared;
+- egress from Clovisor's pod, which the relay now makes, is not
+  restricted by `clovisor.yaml`.
 
 ---
 

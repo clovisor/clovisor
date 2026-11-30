@@ -74,6 +74,9 @@ type HTTPData struct {
 	// address it was forwarded to: the name's, not the one the run chose.
 	QUIC     bool
 	Upstream string
+	// Relay marks a request an Actor sent through the relay (milestone
+	// 8.1), decided against the upstream its path named.
+	Relay bool `json:",omitempty"`
 }
 
 // ExtProcServer decides proxied requests for runs (milestone 2.3). It
@@ -96,6 +99,13 @@ type ExtProcServer struct {
 	// Substrate's egress gateway (milestone 7.4): the Actor is the one
 	// Substrate's Envoy asserts, and no header from the request counts.
 	Gateway *SubstrateGateway
+	// Relay, beside the gateway, is the relay (milestone 8.1): requests
+	// to it are signed with the Actor's run and passed on unread.
+	Relay *Relay
+	// Relayed makes this ext_proc the relay's: a request's run is the one
+	// the hook signed into it, and it is decided against the upstream its
+	// path names.
+	Relayed *Relay
 
 	events  chan<- AuditEvent
 	dropped atomic.Uint64
@@ -508,7 +518,7 @@ func (s *ExtProcServer) onHeaders(ctx context.Context, req *extprocv3.Processing
 		if st.budget.mayInject {
 			remove = append(remove, "content-length")
 		}
-		resp.GetRequestHeaders().Response = &extprocv3.CommonResponse{HeaderMutation: &extprocv3.HeaderMutation{RemoveHeaders: remove}}
+		mergeMutation(resp, &extprocv3.HeaderMutation{RemoveHeaders: remove})
 		resp.ModeOverride = budgetModes
 		return resp, st
 	}
@@ -550,6 +560,7 @@ func (s *ExtProcServer) decideHeaders(ctx context.Context, req *extprocv3.Proces
 	method := headerValue(hm, ":method")
 	authority := headerValue(hm, ":authority")
 	path := headerValue(hm, ":path")
+	rawPath := path
 	rawQuery := ""
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path, rawQuery = path[:i], path[i+1:]
@@ -574,6 +585,46 @@ func (s *ExtProcServer) decideHeaders(ctx context.Context, req *extprocv3.Proces
 		return s.denyUnrecorded(d, ""), headerOutcome{}
 	}
 	d.Host, d.Port = host, port
+	var relayTo *RelayUpstream
+	var relayPath string
+	var relayCg uint64
+	var relayRun string
+	if s.Relayed != nil {
+		// The relay (milestone 8.1): the run is the one the gateway's hook
+		// signed into this request, and the destination the upstream the
+		// path names.
+		var terr error
+		relayCg, relayRun, terr = s.Relayed.verify(headerValue(hm, RelayHeader), method, authority, rawPath)
+		if terr == nil && method == "CONNECT" {
+			terr = errors.New("a CONNECT")
+		}
+		if terr != nil {
+			d.Decision, d.Enforced, d.Reason = policy.ActionDeny, true, "relay: "+terr.Error()
+			d.Message = "The relay takes requests from Actors, through Substrate's egress gateway, which signs each one; " +
+				"this one is not signed for it (" + terr.Error() + ")."
+			return s.denyUnrecorded(d, "from "+attribute(req, "source.address")), headerOutcome{}
+		}
+		up, rest, name, ok := s.Relayed.target(rawPath)
+		if !ok {
+			d.Host, d.Port, d.Path, d.Relay = name, 0, rest, true
+			if i := strings.IndexByte(d.Path, '?'); i >= 0 {
+				d.Path = d.Path[:i]
+			}
+			d.Decision, d.Enforced, d.Reason = policy.ActionDeny, true, "relay: no such upstream"
+			d.Message = fmt.Sprintf("The relay does not serve %q. It serves %s, named first in the path: http://%s/<host>/<path>.",
+				name, strings.Join(s.Relayed.UpstreamList(), ", "), s.Relayed.Host)
+			if id, rcg, _, isRun := s.api.RunFor(relayCg); isRun && id == relayRun {
+				s.record(rcg, rcg, relayRun, d)
+			}
+			return s.denyStatus(d, relayRun, typev3.StatusCode_NotFound), headerOutcome{}
+		}
+		relayTo, relayPath = &up, rest
+		host, port, path, rawQuery = up.Host, up.Port, rest, ""
+		if i := strings.IndexByte(path, '?'); i >= 0 {
+			path, rawQuery = path[:i], path[i+1:]
+		}
+		d.Host, d.Port, d.Path, d.Relay = host, port, path, true
+	}
 	if gw {
 		// Substrate's gateway dials the port the Actor dialed, whatever
 		// the Host says, and decided on it: so does Clovisor.
@@ -635,6 +686,15 @@ func (s *ExtProcServer) decideHeaders(ctx context.Context, req *extprocv3.Proces
 		dst, err2 = attrAddrPort(req, "destination.address", "destination.port")
 	}
 	switch {
+	case relayTo != nil:
+		var id string
+		id, runCg, eff, isRun = s.api.RunFor(relayCg)
+		if !isRun || id != relayRun {
+			d.Decision, d.Enforced, d.Reason = policy.ActionDeny, true, "relay: the run has ended"
+			d.Message = "The run this request was signed for, " + relayRun + ", has ended."
+			return s.denyUnrecorded(d, ""), headerOutcome{}
+		}
+		runID, cg = relayRun, runCg
 	case gw:
 		// The Actor Substrate's Envoy verified on the CONNECT; a tunnel
 		// carries one Actor, and every request here is inside one.
@@ -650,6 +710,10 @@ func (s *ExtProcServer) decideHeaders(ctx context.Context, req *extprocv3.Proces
 				log.Printf("ext_proc: refused %s %s:%d%s, recorded in no run: %s", d.Method, d.Host, d.Port, d.Path, d.Reason)
 			}
 			return s.denyStatus(d, runID, code), headerOutcome{}
+		}
+		if s.Relay.isRelay(host, port) {
+			// To the relay (milestone 8.1), which decides and records it.
+			return s.relayPass(hm, runCg, runID, method, authority, rawPath), headerOutcome{}
 		}
 		isRun, cg = true, runCg
 	case s.api.ActorIdentity():
@@ -834,8 +898,8 @@ func (s *ExtProcServer) decideHeaders(ctx context.Context, req *extprocv3.Proces
 			// HTTP from the run itself. A request: anything but a CONNECT
 			// Envoy terminates, whose requests come through here one by one.
 			// Behind Substrate's gateway every request is inside a tunnel
-			// Clovisor did not see opened.
-			conn := phase == policy.PhaseConnect || (!inner && !gw)
+			// Clovisor did not see opened, and the relay's come from it.
+			conn := phase == policy.PhaseConnect || (!inner && !gw && relayTo == nil)
 			reqs := !(phase == policy.PhaseConnect && terminated)
 			if ok, wait := s.checkRates(&d, ed, eff, runID, conn, reqs); !ok {
 				s.record(cg, runCg, runID, d)
@@ -885,9 +949,15 @@ func (s *ExtProcServer) decideHeaders(ctx context.Context, req *extprocv3.Proces
 		// A remote MCP server for this run: inspect its JSON-RPC.
 		out.mcp = &remoteMCP{host: policy.NormalizeHost(host), runID: runID, runCg: runCg, eff: eff, ctx: ctx}
 	}
-	return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_RequestHeaders{
+	resp := &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_RequestHeaders{
 		RequestHeaders: &extprocv3.HeadersResponse{},
-	}}, out
+	}}
+	if relayTo != nil {
+		// Sent to the upstream, routed again by Envoy.
+		mergeMutation(resp, relayRoute(*relayTo, relayPath))
+		resp.GetRequestHeaders().Response.ClearRouteCache = true
+	}
+	return resp, out
 }
 
 // actorRun identifies the Actor behind a request (milestone 7.3): its

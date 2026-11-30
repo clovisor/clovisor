@@ -1,14 +1,17 @@
 # Clovisor beside Agent Substrate's egress gateway
 
 Clovisor as the additional `ext_proc` of Substrate's egress gateway
-(milestones 7.4 to 7.6). Substrate verifies each Actor and applies its
+(milestones 7.4 to 7.6), and its relay (8.1). Substrate verifies each Actor and applies its
 `EgressPolicy`. Clovisor then decides each request Substrate allowed
 against the Actor's profile, narrates its refusals, and keeps each
 Actor's timeline, across restarts of its pod.
 
-- `clovisor.yaml`: namespace, ServiceAccount, Service, the state volume's
-  PersistentVolumeClaim, and the Deployment (`${CLOVISOR_IMAGE}` is
-  substituted when applied).
+- `clovisor.yaml`: namespace, ServiceAccount, Service, the relay's
+  NetworkPolicy, the state volume's PersistentVolumeClaim, and the
+  Deployment, with the relay's Envoy beside the node agent
+  (`${CLOVISOR_IMAGE}` is substituted when applied). The relay (8.1)
+  takes Actors' model calls whole, through Substrate's gateway:
+  operator guide §17, The relay.
 - `Dockerfile`: built by `make substrate-image`.
 - `policy/`: profiles and ceilings for Substrate's egress and sandbox
   demos and for the coding agents as Actors, loaded from the

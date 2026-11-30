@@ -8,6 +8,14 @@
 # certificate for clovisor.clovisor-system.svc, with its podidentity client
 # certificate, which Clovisor admits only for atenet-egress. Clovisor reaches
 # Substrate's API with its own podidentity certificate.
+#
+# The relay (milestone 8.1): an agent whose base URL is
+#   http://clovisor.clovisor-system.svc.cluster.local/<upstream host>
+# sends its model calls through Substrate's gateway to an Envoy in this
+# pod, where Clovisor decides them whole (bodies, responses, held asks),
+# then calls the upstream. Only the gateway can reach it (the
+# NetworkPolicy below), and the hook signs each request with the Actor's
+# run. -relay-upstreams lists what it serves.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -41,6 +49,35 @@ spec:
   - name: sandbox
     port: 9444
     targetPort: sandbox
+  # The relay (milestone 8.1): plain HTTP, as Substrate's gateway sends
+  # in-cluster traffic on its cleartext chain.
+  - name: relay
+    port: 80
+    targetPort: relay
+---
+# The relay takes requests from Substrate's egress gateway only; ext_proc
+# and the sandbox points are mTLS, and check their clients themselves.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: clovisor
+  namespace: clovisor-system
+spec:
+  podSelector:
+    matchLabels:
+      app: clovisor
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: ate-system }
+      podSelector:
+        matchLabels: { app: atenet-egress }
+    ports:
+    - { port: relay }
+  - ports:
+    - { port: extproc }
+    - { port: sandbox }
 ---
 # Clovisor's state: the grants of live runs and every run's timeline.
 # The cluster's default StorageClass; ReadWriteOnce, with one replica.
@@ -102,6 +139,12 @@ spec:
         - -policy-dir=/etc/clovisor/policy
         - -runtime-dir=/run/clovisor/agent
         - -state-dir=/var/lib/clovisor/agent
+        - -relay-listen=0.0.0.0:8080
+        - -relay-host=clovisor.clovisor-system.svc.cluster.local
+        # The hosts the relay serves, as http://<relay>/<host>/<path>:
+        # host or https://host[:port] for TLS, http://host[:port] for
+        # cleartext in the cluster.
+        - -relay-upstreams=api.anthropic.com,api.openai.com,generativelanguage.googleapis.com
         ports:
         - name: extproc
           containerPort: 9443
@@ -123,6 +166,27 @@ spec:
         - { name: state, mountPath: /var/lib/clovisor }
         - { name: servicedns, mountPath: /run/servicedns.podcert.ate.dev, readOnly: true }
         - { name: podidentity, mountPath: /run/podidentity.podcert.ate.dev, readOnly: true }
+      # The relay's Envoy, on the bootstrap the node agent writes, calling
+      # its ext_proc over a unix socket in the volume they share.
+      - name: relay
+        image: envoyproxy/envoy:v1.39.5
+        command: ["/bin/sh", "-c"]
+        args:
+        - until [ -s /run/clovisor/agent/relay/envoy.json ]; do sleep 1; done;
+          exec envoy -c /run/clovisor/agent/relay/envoy.json --log-level warn
+        ports:
+        - name: relay
+          containerPort: 8080
+        readinessProbe:
+          tcpSocket: { port: relay }
+          periodSeconds: 5
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - { name: runtime, mountPath: /run/clovisor }
       volumes:
       - name: policy
         configMap:
