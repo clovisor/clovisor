@@ -1,0 +1,8 @@
+# The relay demo (milestones 8.2, 8.5; deploy/substrate/agents): Actors of
+# the relay-claude-code template, claude-code whose base URL is Clovisor's relay.
+# One ceiling per template: a ceiling names one ActorTemplate.
+kind: ProfileCeiling
+metadata: { name: relay-claude-code }
+spec:
+  appliesTo: { atespace: ate-demo-sandbox, actorTemplate: relay-claude-code }
+  default: relay-demo

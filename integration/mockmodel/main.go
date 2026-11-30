@@ -142,7 +142,11 @@ func toolNames(req map[string]any) []string {
 	tools, _ := req["tools"].([]any)
 	for _, t := range tools {
 		m, _ := t.(map[string]any)
-		if f, ok := m["function"].(map[string]any); ok { // OpenAI
+		if ns, ok := m["tools"].([]any); ok && m["type"] == "namespace" { // OpenAI Responses: Codex's MCP tools, as namespace.tool
+			for _, n := range toolNames(map[string]any{"tools": ns}) {
+				out = append(out, str(m["name"])+"."+n)
+			}
+		} else if f, ok := m["function"].(map[string]any); ok { // OpenAI
 			out = append(out, str(f["name"]))
 		} else if decls, ok := m["functionDeclarations"].([]any); ok { // Gemini
 			for _, d := range decls {
@@ -163,9 +167,38 @@ func str(v any) string { s, _ := v.(string); return s }
 // no agent's own system prompt contains: "run: " is in Claude Code's.
 var promptCmd = regexp.MustCompile(`MOCK-RUN: ([^"\\]+)`)
 
+// promptMCP is a tool of the agent's MCP server "mocktools" a prompt asks
+// the model to call ("MOCK-MCP: <tool>"), with no arguments (milestone 8.5).
+var promptMCP = regexp.MustCompile(`MOCK-MCP: (\w+)`)
+
+// pickMCP finds the agent's name for the MCP tool a prompt asks for: the
+// tool's own, or one with the server's name in it, as agents prefix them.
+func pickMCP(req map[string]any) (name string, args map[string]any, asked bool) {
+	b, err := json.Marshal(req)
+	if err != nil {
+		return "", nil, false
+	}
+	m := promptMCP.FindSubmatch(b)
+	if m == nil {
+		return "", nil, false
+	}
+	want := string(m[1])
+	for _, n := range toolNames(req) {
+		if n == want || (strings.Contains(n, "mocktools") && strings.HasSuffix(n, want)) {
+			return n, map[string]any{}, true
+		}
+	}
+	log.Printf("MOCK-MCP: no tool %s among %v", want, toolNames(req))
+	return "", nil, true
+}
+
 // pickShell finds the shell tool and the arguments to call it with: the
-// command as a string, or as an argv when the schema wants an array.
+// command as a string, or as an argv when the schema wants an array; or
+// the MCP tool a prompt asks for.
 func pickShell(req map[string]any) (name string, args map[string]any) {
+	if n, a, asked := pickMCP(req); asked {
+		return n, a
+	}
 	cmd := cmd
 	if b, err := json.Marshal(req); err == nil {
 		if m := promptCmd.FindSubmatch(b); m != nil {
@@ -390,6 +423,9 @@ func responses(w http.ResponseWriter, req map[string]any) {
 		argJSON, _ := json.Marshal(args)
 		item = map[string]any{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": name,
 			"arguments": string(argJSON), "status": "completed"}
+		if ns, n, ok := strings.Cut(name, "."); ok {
+			item["namespace"], item["name"] = ns, n
+		}
 	} else {
 		item = map[string]any{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
 			"content": []any{map[string]any{"type": "output_text", "text": *done, "annotations": []any{}}}}
@@ -428,7 +464,12 @@ func responses(w http.ResponseWriter, req map[string]any) {
 func mcp(w http.ResponseWriter, r *http.Request, req map[string]any) {
 	method, _ := req["method"].(string)
 	id, hasID := req["id"]
-	logReq("mcp "+method, req, "")
+	logReq("mcp "+r.Method+" "+method, req, "")
+	if r.Method == http.MethodGet || r.Method == http.MethodDelete {
+		// No stream of its own to offer, nor sessions to end.
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
 	if r.Method != http.MethodPost || method == "" {
 		http.Error(w, "POST a JSON-RPC request", http.StatusBadRequest)
 		return

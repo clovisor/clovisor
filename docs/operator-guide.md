@@ -1808,33 +1808,43 @@ It checks:
     SHA-256 of the binary built into the image (Gemini CLI: Alpine's
     `node`); and the tool's `curl`, with its argv;
   - anything else it reached was refused;
-- the relay (§17 The relay), from an Actor of the `claude-code`
-  template, with the scripted model among its upstreams:
-  - a model call through it gets the model's answer, with a forged
-    `x-clovisor-relay` from the Actor replaced by the hook's;
-  - `GET /v1/models` is refused by the profile, against the model's
-    host, and narrated; an upstream it does not serve gets `404`;
-  - a Claude Code turn with the relay as its base URL finishes, and its
-    tool's refusal reaches the model;
-  - the timeline holds its model calls, marked `via the relay`, and no
-    decision on the relay itself;
-  - a pod outside the gateway gets no answer from the relay;
-  - through the relay, with the `relay-demo` profile (a `relay`
-    ActorTemplate on Claude Code's image, whose base URL is the relay):
-    an AWS key in a body is refused with the content rule's message; a
-    model the rule does not list is refused; a request the `ask-chat`
-    rule holds is approved, then another denied, with `agentctl` in
-    Clovisor's pod; calls are charged from their responses until the
-    300-token budget refuses one. The timeline's summary holds the
-    content refusal, the refused model and the spend, and the asks name
-    who decided. The receipt for the template places those rules at the
-    relay;
-  - remote MCP through the relay, to the scripted model's `/mcp` under a
-    name of its own (`mcp.egress-target`): `tools/list` withholds the
-    denied `delete_repo`; `search` is answered; `delete_repo` is refused
-    as a tool error naming the profile; the server's sampling request is
-    cut from its event stream, its result kept. Each decision is in the
-    timeline.
+- each coding agent again, through the relay (§17 The relay): an
+  ActorTemplate `relay-<agent>` of the same image whose base URL is the
+  relay, under the `relay-demo` profile (`RELAY_AGENTS`, default
+  `AGENTS`, picks them):
+  - a turn finishes, its model calls decided whole at the relay, and its
+    tool's refusal (at the gateway, as before) reaches the model;
+  - its own MCP client, pointed at the scripted model's `/mcp` through
+    the relay under a name of its own (`mcp.egress-target`): the tools
+    the model is offered lack the denied `delete_repo`, which
+    `tools/list` withheld on the way; the model calls `search`, allowed,
+    and the server's answer reaches it;
+  - an AWS key in its prompt: its model call is refused by the content
+    rule, and the rule's message is in the agent's own output;
+  - a model the rule does not list (`gpt-5`): refused, the narration in
+    its output (not Gemini CLI, whose API names the model in its path,
+    which a model list does not read);
+  - Claude Code and Codex: calls from the Actor spend the 300-token
+    budget, charged from the responses; the agent's next turn is refused
+    with the budget's narration. OpenCode: every model call is held by
+    the `ask-chat` rule, and approved from Clovisor's pod while its turns
+    run;
+  - its timeline holds its model calls, marked `via the relay`; the
+    content refusal and the refused model in its summary; the MCP call;
+    the spend and the calls refused past it, or the approved asks; the
+    tool's refused GET; and no decision on the relay itself;
+- and from Claude Code's relay Actor, with curl: a forged
+  `x-clovisor-relay` is replaced by the hook's; `GET /v1/models` is
+  refused by the profile against the model's host; an upstream the relay
+  does not serve gets `404`; content and model-list refusals are `403`;
+  a request `ask-chat` holds is approved, then another denied, with
+  `agentctl` in Clovisor's pod, each in the timeline with who decided;
+  `tools/list` withholds `delete_repo`, which, called anyway, is refused
+  as a tool error naming the profile; the server's sampling request is
+  cut from its event stream, its result kept. The receipt for the
+  template places those rules at the relay;
+- each relay Actor had one run, on one replica, whichever its requests
+  reached; a pod outside the gateway gets no answer from the relay.
 
 `substrate-clean` also puts the sandbox pool back on Substrate's image,
 before the sink goes, and deletes the agents' ActorTemplates.
@@ -2095,8 +2105,9 @@ Envoy's image.
 | Gemini CLI | `GOOGLE_GEMINI_BASE_URL=http://clovisor.clovisor-system.svc.cluster.local/generativelanguage.googleapis.com` |
 | OpenCode | the provider's `baseURL`, as Codex's |
 
-All four kept the path prefix in tests (the 8.0 spikes; §16 runs Claude
-Code through the relay). What an agent sends to its base URL besides
+All four keep the path prefix (the 8.0 spikes; §16 runs each through
+the relay, with its own MCP client too: `deploy/substrate/agents/turn.sh`
+has each one's configuration). What an agent sends to its base URL besides
 model calls, such as Claude Code's `HEAD /api/hello`, goes through the
 relay too, decided by the profile.
 
@@ -2109,9 +2120,11 @@ a node (milestone 8.2; §16 tests each on kind):
   and refuse once spent;
 - **asks** are held at the relay for a person. Substrate's gateway waits
   as long as the relay holds a request (its 2 s limit is on the hook's
-  answer only). Decide from Clovisor's pod:
-  `kubectl -n clovisor-system exec deploy/clovisor -- agentctl pending`,
-  then `agentctl approve <id>` or `deny`. With Actor identity the pod's
+  answer only). Decide from the Clovisor replica that owns the Actor
+  (Replicas, below), which holds it:
+  `kubectl -n clovisor-system exec clovisor-0 -c clovisor -- agentctl pending`
+  on each replica, then `agentctl approve <id>` or `deny` on the one
+  that lists it. With Actor identity the pod's
   own user decides: no process of an Actor runs there;
 - **audit profiles** record real would-denies, from what the body held,
   not the `(needs the body)` beside the gateway;
@@ -2211,10 +2224,14 @@ The data stays where it arrived; only the decisions move.
 In the pod, `agentctl` reads the node agent's state:
 
 ```sh
-kubectl -n clovisor-system exec deploy/clovisor -- agentctl status
-kubectl -n clovisor-system exec deploy/clovisor -- agentctl events          # recent runs
-kubectl -n clovisor-system exec deploy/clovisor -- agentctl events <run>    # one timeline
+kubectl -n clovisor-system exec clovisor-0 -c clovisor -- agentctl status
+kubectl -n clovisor-system exec clovisor-0 -c clovisor -- agentctl events          # recent runs
+kubectl -n clovisor-system exec clovisor-0 -c clovisor -- agentctl events <run>    # one timeline
 ```
+
+Each replica answers for the Actors it owns (Replicas, above): run these
+on each, `clovisor-0`, `clovisor-1`, and so on. The log line below names
+the replica that holds a run.
 
 - `agentctl status`: active runs, what was restored at start, and, with
   the sandbox audit, each node's sink: sandboxes accepted and refused,

@@ -1,7 +1,0 @@
-# The relay demo (milestone 8.2; deploy/substrate/agents): Actors of the
-# relay template, an agent image whose base URL is Clovisor's relay.
-kind: ProfileCeiling
-metadata: { name: relay-demo }
-spec:
-  appliesTo: { atespace: ate-demo-sandbox, actorTemplate: relay }
-  default: relay-demo

@@ -1,0 +1,8 @@
+# The relay demo (milestones 8.2, 8.5; deploy/substrate/agents): Actors of
+# the relay-gemini-cli template, gemini-cli whose base URL is Clovisor's relay.
+# One ceiling per template: a ceiling names one ActorTemplate.
+kind: ProfileCeiling
+metadata: { name: relay-gemini-cli }
+spec:
+  appliesTo: { atespace: ate-demo-sandbox, actorTemplate: relay-gemini-cli }
+  default: relay-demo

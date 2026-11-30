@@ -3,8 +3,9 @@
 **Status:** Phases 1 (audit), 2 (explicit proxy and MCP), 3 (transparent
 mode on Linux), 4 (kernel enforcement), 5 (content, limits, budgets and
 approvals), 6 (restart recovery and TLS visibility) and 7 (real agents,
-hardening, and Kubernetes with Agent Substrate) implemented; Phase 8
-planned ·
+hardening, and Kubernetes with Agent Substrate) and 8 (Actors' traffic
+through Clovisor whole: the relay, body rules, MCP, replicas)
+implemented ·
 **Date:** 2026-11-14, revised 2026-11-30 · **Repo:** `clovisor` ·
 **Operating it:** [operator guide](operator-guide.md)
 
@@ -140,6 +141,7 @@ place:
 | 8.2 body rules for Actors, through the relay: content rules, model lists, budgets and held asks enforced as on a node, and real would-denies under audit. Asks on Actors' requests decided by the node agent's user from Clovisor's pod. The ActorTemplate receipt places relayed rules at the relay (`--relay-upstreams`). A `relay-demo` profile and template in the kind e2e. | [8.2 status](#82-status-2026-11-30) |
 | 8.3 remote MCP for Actors, through the relay: tool policy, `tools/list` filtering and pinning, and sampling control, as for remote MCP on a node. The receipt places relayed MCP servers at the relay. The scripted model serves MCP under a host of its own in the kind e2e. | [8.3 status](#83-status-2026-11-30) |
 | 8.4 replicas: a StatefulSet; each Actor owned by one replica (rendezvous hashing over the ready replicas the headless Service lists); a replica that gets another's Actor, from the gateway, the relay or a sandbox sink, forwards the stream or events to the owner over mTLS. Moved runs end once two checks agree. Hashing in Substrate's gateway, as planned, is not possible. | [8.4 status](#84-status-2026-11-30) |
+| 8.5 tests and docs: the kind e2e runs all four coding agents through the relay, each in its own ActorTemplate, with its own MCP client: a content rule, a model list, budgets, held asks and MCP tool filtering, each refusal narrated in the agent's own output and recorded in its run. Relay forwarding between replicas exercised end to end. | [8.5 status](#85-status-2026-11-30) |
 
 ---
 
@@ -1560,7 +1562,7 @@ The table is history. The legacy code is in commit `6e4a215` and earlier.
 | **5** | Budgets (stateful), content policy, ask-mode with a human approval UI, MCP sampling control, opt-in SNI-forwarded QUIC. | Higher |
 | **6** | Restart recovery, then TLS uprobes for visibility without termination. *Revised 2026-11-24: restart recovery added* ([Phase 6 plan](#phase-6-plan-2026-11-24)). | Low |
 | **7** | Validation against real agents and hardening; then Kubernetes: Actor identity and Clovisor as Agent Substrate's egress policy point. *New 2026-11-25* ([Phase 7 plan](#phase-7-plan-2026-11-25)). | Low on nodes; new on Kubernetes |
-| **8** | Bodies, responses, asks and MCP for Actors: a relay in the Clovisor pod that the agents' base URLs name, told the Actor's run by the gateway hook. *New 2026-11-30* ([Phase 8 plan](#phase-8-plan-2026-11-30)). | New in the data path of Actors' model calls |
+| **8** | Bodies, responses, asks and MCP for Actors: a relay in the Clovisor pod that the agents' base URLs name, told the Actor's run by the gateway hook. *New 2026-11-30* ([Phase 8 plan](#phase-8-plan-2026-11-30)); implemented ([8.5 status](#85-status-2026-11-30)). | New in the data path of Actors' model calls |
 
 **Why this order.** The original order put the proxy at Phase 3 and MCP at
 Phase 5, behind kernel enforcement. That front-loaded the least novel part
@@ -6242,8 +6244,65 @@ Still to do:
   Actors alone for up to 5 s; the e2e waits a listing interval;
 - forwarding is per stream: the data stays on the replica it reached;
 - the operator finds a run's replica by its log;
-- an agent's own MCP client through the relay;
+- ~~an agent's own MCP client through the relay~~ (8.5);
 - the spend summary could count budget refusals with the spend.
+
+
+#### 8.5 status (2026-11-30)
+
+Phase 8 is done. The kind e2e runs each coding agent twice: through the
+gateway alone, as in 7.6, and through the relay.
+
+Implemented:
+- **The agents through the relay** (`integration/substrate/e2e.sh`):
+  each agent gets an ActorTemplate of its own image, `relay-<agent>`,
+  whose base URL is the relay, under `relay-demo`, a ceiling each
+  (a ceiling names one template). In each Actor, with the agent itself:
+  a turn, its model calls decided whole and its tool's refusal reaching
+  the model; its own MCP client to the scripted server through the
+  relay, offered no `delete_repo` (withheld from `tools/list`), its call
+  of `search` answered; an AWS key in its prompt, refused; `gpt-5`,
+  refused (not Gemini CLI); Claude Code and Codex past their 300-token
+  budgets, refused; OpenCode's every call held for a person and
+  approved. Each refusal's narration is checked in the agent's own
+  output, and each decision in its run's timeline. The curl checks of
+  8.1 to 8.3 run in Claude Code's relay Actor.
+- **`relay-demo`** has a rule per agent API: the model list and budget
+  on Anthropic's and OpenAI Responses' paths, Gemini's allowed by path,
+  Chat Completions asked with the model list. GET and DELETE on `/mcp`
+  are allowed: MCP clients open a stream and end their session with
+  them, and the server answers `405`.
+- **`deploy/substrate/agents/turn.sh`**: `AGENT_MODEL` and `MCP_URL`
+  per turn; each agent's MCP configuration. Claude Code runs with
+  `ENABLE_TOOL_SEARCH=false`: otherwise its MCP tools sit behind its
+  tool search, not in the request's tools.
+- **The scripted model**: `MOCK-MCP: <tool>` calls the agent's MCP tool
+  of that name, under each agent's prefix; Codex's MCP tools come as
+  Responses `namespace` tools and are called with a `namespace` field.
+
+Result: `make substrate-e2e` on kind (arm64, two replicas, all four
+agents), 143 of 144; then, the one failure fixed, OpenCode alone
+through the relay, 88 of 88.
+The failure was the demo's: a rule's `message` narrates each of its
+refusals, and `ask-chat`'s spoke only of asking, so OpenCode's refused
+model was narrated as an ask. The message now says both. Forwarded to
+owners across the run: 118 gateway requests, 61 relay requests and 410
+sandbox events. Relay forwarding, unit-tested only in 8.4, ran end to
+end. Each relay Actor had one run, on one replica.
+
+Seen on the way:
+- **Each agent shows the relay's `403` message.** Claude Code prints it
+  after "Failed to authenticate. API Error: 403"; Codex and Gemini CLI
+  print the JSON body; OpenCode prints "Forbidden: <message>". Codex
+  retries a `403` five times, so its refusals count five.
+- **Gemini's model list and budget are not enforced.** Its API names
+  the model in the path, and its `usageMetadata` is not read.
+- **OpenCode also asks `models.opencode.ai` and npm** at each start;
+  `relay-demo` refuses both, and it carries on.
+
+Still to do (from 8.4, and):
+- a model list read from Gemini's path, and Gemini's usage for budgets;
+- the weekly substrate CI has not yet run on Phase 8.
 
 ---
 
