@@ -124,6 +124,8 @@ func (r *ActorReceipt) Write(w io.Writer) error {
 			hosts = cr.hosts
 		} else if cc := contents[pl.Rule]; cc != nil {
 			hosts = cc.hosts
+		} else if strings.HasPrefix(pl.Rule, "mcp/") || strings.HasPrefix(pl.Rule, "mcp (") {
+			hosts = mcpHosts(cp, pl)
 		}
 		if all, some := relayedHosts(hosts, relayed); all && where != gwNotHere {
 			where, note = gwRelay, relayNote(cp, pl, rules[pl.Rule])
@@ -257,8 +259,14 @@ func relayedHosts(hosts []hostPattern, relayed map[string]bool) (all bool, some 
 func relayNote(cp *CompiledProfile, pl Placement, cr *compiledRule) string {
 	rule := pl.Rule
 	switch {
+	case cr != nil:
+		// An egress rule, whatever its name.
 	case strings.HasPrefix(rule, "content/"):
 		return "request bodies and query strings read at the relay"
+	case rule == "mcp/sampling":
+		return "the servers' event streams read at the relay: sampling requests decided there"
+	case strings.HasPrefix(rule, "mcp/") || strings.HasPrefix(rule, "mcp ("):
+		return "MCP messages and their answers read at the relay: tool calls decided, tools/list filtered (and pinned, if the server rule asks)"
 	case cr == nil:
 		return strings.Join(pl.Notes, "; ")
 	}
@@ -289,4 +297,31 @@ func relayNote(cp *CompiledProfile, pl Placement, cr *compiledRule) string {
 		notes = append(notes, "host and port")
 	}
 	return strings.Join(notes, "; ")
+}
+
+// mcpHosts are the remote MCP servers' hosts a placement covers: its
+// server's, for mcp/<server>, or every remote server's, for the default
+// and sampling. A stdio server has none: it is not the relay's.
+func mcpHosts(cp *CompiledProfile, pl Placement) []hostPattern {
+	if cp.mcp == nil || pl.Tier == "gateway" {
+		return nil
+	}
+	name := strings.TrimPrefix(pl.Rule, "mcp/")
+	all := name == "sampling" || strings.HasPrefix(pl.Rule, "mcp (")
+	var out []hostPattern
+	for _, sv := range cp.mcp.Servers {
+		if !all && sv.Name != name {
+			continue
+		}
+		if sv.Match.FQDN == "" {
+			if !all {
+				return nil
+			}
+			continue
+		}
+		if hp, err := parseHost(sv.Match.FQDN); err == nil {
+			out = append(out, hp)
+		}
+	}
+	return out
 }

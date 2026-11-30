@@ -3,7 +3,8 @@
 # reach Clovisor whole. Each rule here needs the body, a response or a
 # person, which beside Substrate's gateway alone would be refused: a
 # model list and a token budget on the Anthropic API, a person's approval
-# for the Chat Completions API, and no AWS keys sent to the model.
+# for the Chat Completions API, no AWS keys sent to the model, and tool
+# policy for a remote MCP server (milestone 8.3).
 kind: AgentProfile
 metadata: { name: relay-demo }
 spec:
@@ -23,6 +24,10 @@ spec:
         ask: { timeout: 90s }
         action: ask
         message: "The relay demo asks before it uses the Chat Completions API."
+      - name: mcp-server
+        to: { fqdn: ["mcp.egress-target.svc.cluster.local"], ports: [80] }
+        http: { methods: [POST], paths: ["/mcp"] }
+        action: allow
       - name: whoami-read
         to: { fqdn: ["whoami.egress-target.svc.cluster.local"], ports: [80] }
         http: { methods: [GET], paths: ["/", "/allowed"] }
@@ -38,3 +43,11 @@ spec:
       action: deny
       to: { fqdn: ["mockmodel.egress-target.svc.cluster.local"] }
       message: "An AWS access key may not be sent to the model."
+  mcp:
+    default: deny
+    servers:
+      - name: mock-tools
+        match: { fqdn: "mcp.egress-target.svc.cluster.local" }
+        tools: { allow: ["search", "get_file", "summarize"], deny: ["delete_*"] }
+        pin_tool_definitions: true
+    sampling: { action: deny, message: "The relay demo's MCP servers may not ask for sampling." }

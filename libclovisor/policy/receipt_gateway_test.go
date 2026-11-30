@@ -32,6 +32,7 @@ spec:
       - { name: search, to: { fqdn: ["search.example.com"] }, action: rate-limit, rate: { requests: 2, per: 1m } }
       - { name: hosts, to: { fqdn: ["files.example.com"], ports: [443] }, action: allow }
       - { name: no-evil, to: { fqdn: ["evil.example"] }, action: deny, message: "No evil." }
+      - { name: mcp-host, to: { fqdn: ["mcp.example.com"] }, http: { methods: [POST] }, action: allow }
   content:
     - { name: aws-keys, regex: "AKIA[0-9A-Z]{16}", action: deny }
   mcp:
@@ -200,7 +201,7 @@ func TestActorReceiptRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Relayed = []string{"api.example.com", "llm.example.com", "pypi.org"}
+	r.Relayed = []string{"api.example.com", "llm.example.com", "pypi.org", "mcp.example.com"}
 	var b strings.Builder
 	if err := r.Write(&b); err != nil {
 		t.Fatal(err)
@@ -208,19 +209,22 @@ func TestActorReceiptRelay(t *testing.T) {
 	out := b.String()
 	t.Log("\n" + out)
 	for rule, want := range map[string]string{
-		"model":            "Clovisor, at the relay +its model read from the body at the relay; host, method and path$",
-		"spend":            "Clovisor, at the relay +charged from the responses' usage at the relay$",
-		"pypi":             "Clovisor, at the relay +held at the relay for a person .*after 2m0s, deny$",
-		"content/aws-keys": "refused +requests with a body.*; at the relay for api.example.com, llm.example.com, pypi.org$",
-		"gh":               "Clovisor, on request headers +host, dialed port, method and path",
-		"mcp/fs":           "not enforced",
+		"model":              "Clovisor, at the relay +its model read from the body at the relay; host, method and path$",
+		"spend":              "Clovisor, at the relay +charged from the responses' usage at the relay$",
+		"pypi":               "Clovisor, at the relay +held at the relay for a person .*after 2m0s, deny$",
+		"content/aws-keys":   "refused +requests with a body.*; at the relay for api.example.com, llm.example.com, pypi.org, mcp.example.com$",
+		"gh":                 "Clovisor, on request headers +host, dialed port, method and path",
+		"mcp/fs":             "not enforced",
+		"mcp/tools":          "Clovisor, at the relay +MCP messages and their answers read at the relay",
+		"mcp-host":           "Clovisor, at the relay +host, method and path$",
+		"mcp (default deny)": "Clovisor, at the relay +MCP messages",
 	} {
 		m := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(rule) + `  +(.*)$`).FindStringSubmatch(out)
 		if m == nil || !regexp.MustCompile(want).MatchString(m[1]) {
 			t.Errorf("%s: %v, want /%s/", rule, m, want)
 		}
 	}
-	for _, want := range []string{"Relay       for api.example.com, llm.example.com, pypi.org", "At the relay for some hosts"} {
+	for _, want := range []string{"Relay       for api.example.com, llm.example.com, pypi.org, mcp.example.com", "At the relay for some hosts"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q", want)
 		}

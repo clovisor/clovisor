@@ -1828,7 +1828,13 @@ It checks:
     300-token budget refuses one. The timeline's summary holds the
     content refusal, the refused model and the spend, and the asks name
     who decided. The receipt for the template places those rules at the
-    relay.
+    relay;
+  - remote MCP through the relay, to the scripted model's `/mcp` under a
+    name of its own (`mcp.egress-target`): `tools/list` withholds the
+    denied `delete_repo`; `search` is answered; `delete_repo` is refused
+    as a tool error naming the profile; the server's sampling request is
+    cut from its event stream, its result kept. Each decision is in the
+    timeline.
 
 `substrate-clean` also puts the sandbox pool back on Substrate's image,
 before the sink goes, and deletes the agents' ActorTemplates.
@@ -2105,7 +2111,15 @@ a node (milestone 8.2; §16 tests each on kind):
   then `agentctl approve <id>` or `deny`. With Actor identity the pod's
   own user decides: no process of an Actor runs there;
 - **audit profiles** record real would-denies, from what the body held,
-  not the `(needs the body)` beside the gateway.
+  not the `(needs the body)` beside the gateway;
+- **remote MCP servers** (milestone 8.3), when the agent's MCP config
+  names the server through the relay
+  (`http://clovisor.clovisor-system.svc.cluster.local/<server host>/<path>`):
+  tool calls are decided by the server rule, `tools/list` is filtered
+  and pinned, and sampling requests in the server's event streams are
+  decided, as Phase 2 and 5.5 do for remote MCP on a node. Give each MCP
+  server a host of its own: an MCP rule matches a host, and a model API
+  on the same host would be read as MCP.
 
 To set it up:
 - **Upstreams.** `-relay-upstreams` lists what the relay serves:

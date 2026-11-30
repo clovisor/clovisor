@@ -55,6 +55,9 @@ MODEL_URL=http://mockmodel.${TARGET_NS}.svc.cluster.local
 # The relay (milestone 8.1), and what it serves the scripted model as.
 RELAY=http://clovisor.${NS}.svc.cluster.local
 RELAY_MODEL=${RELAY}/mockmodel.${TARGET_NS}.svc.cluster.local
+# The scripted model is also a remote MCP server (8.3), under its own name.
+MCP_URL=http://mcp.${TARGET_NS}.svc.cluster.local
+RELAY_MCP=${RELAY}/mcp.${TARGET_NS}.svc.cluster.local/mcp
 RELAY_ACTOR=${RELAY_ACTOR:-clovisor-relay}
 
 for t in kubectl kubectl-ate curl python3 docker go openssl; do
@@ -199,6 +202,8 @@ for e in tl.get("events", []):
               "container=" + (e.get("container") or "-"), "argv=" + " ".join(e.get("args") or []).replace("\n", " ")[:240])
     elif e.get("source") == "gvisor" and t == "connect":
         print("gvisor-connect", e.get("proto"), "%s:%s" % (e.get("dst_ip"), e.get("dst_port")), e.get("result"))
+    elif t == "mcp":
+        print("mcp", e.get("mcp_server"), e.get("method"), e.get("mcp_name") or "-", e.get("decision"), e.get("reason") or "")
     elif e.get("source") == "gvisor":
         print("gvisor-" + t, e.get("note", ""))
 sm = tl.get("summary") or {}
@@ -271,7 +276,7 @@ log "deploy Clovisor (${CLOVISOR_IMAGE})"
 ${K} create namespace "${NS}" >/dev/null 2>&1 || true
 ${K} -n "${NS}" create configmap clovisor-policy --from-file="${ROOT}/deploy/substrate/policy" --dry-run=client -o yaml | ${K} apply -f - >/dev/null
 # The relay (8.1) serves the scripted model too.
-sed -e "s|\${CLOVISOR_IMAGE}|${CLOVISOR_IMAGE}|" -e "s|^\( *- -relay-upstreams=.*\)$|\1,${MODEL_URL}|" \
+sed -e "s|\${CLOVISOR_IMAGE}|${CLOVISOR_IMAGE}|" -e "s|^\( *- -relay-upstreams=.*\)$|\1,${MODEL_URL},${MCP_URL}|" \
   "${ROOT}/deploy/substrate/clovisor.yaml" | ${K} apply -f - >/dev/null
 ${K} -n "${NS}" rollout restart deployment/clovisor >/dev/null
 ${K} -n "${NS}" rollout status deployment/clovisor --timeout=180s
@@ -637,7 +642,7 @@ relay_checks() {
   for _ in $(seq 1 30); do run_cmd true; [[ "${EXIT}" == 0 ]] && break; sleep 1; done
   [[ "${EXIT}" == 0 ]] || { fail "the relay: its Actor does not answer: $(cat "${WORK}/pf-relay.log")"; stop_proxy; return; }
   info "the relay's receipt for its template:"
-  agentctl explain --actor "${SBX_NS}/relay" --relay-upstreams "${MODEL_URL}" /etc/clovisor/policy 2>&1 | sed -n '/^RULE/,/^$/p' | sed 's/^/   /' || true
+  agentctl explain --actor "${SBX_NS}/relay" --relay-upstreams "${MODEL_URL},${MCP_URL}" /etc/clovisor/policy 2>&1 | sed -n '/^RULE/,/^$/p' | sed 's/^/   /' || true
 
   # post PATH JSON [CURL ARGS...]: the Actor POSTs to the scripted model
   # through the relay; OUT ends with the status.
@@ -695,6 +700,23 @@ relay_checks() {
   ask_decide deny
   [[ "${ASK_OUT}" == *$'\n403' ]] && pass "ask: held, denied, refused: 403" || fail "ask, denied: ${ASK_OUT:0:300}"
 
+  # Remote MCP (8.3): the server's JSON-RPC and answers, read at the relay.
+  rpc() { run_cmd curl -s -w '\n%{http_code}' -X POST -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"$2\"${3:+,\"params\":$3}}" "${RELAY_MCP}"; }
+  rpc 1 initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}'
+  [[ "${OUT}" == *$'\n200' ]] && grep -q protocolVersion <<<"${OUT}" && pass "MCP through the relay: initialize" || fail "MCP initialize: ${OUT:0:300}"
+  rpc 2 tools/list
+  grep -q '"search"' <<<"${OUT}" && grep -q '"get_file"' <<<"${OUT}" && ! grep -q delete_repo <<<"${OUT}" &&
+    pass "MCP: tools/list filtered at the relay (delete_repo withheld)" || fail "MCP tools/list: ${OUT:0:400}"
+  rpc 3 tools/call '{"name":"search","arguments":{}}'
+  grep -q "mock ran search" <<<"${OUT}" && pass "MCP: an allowed tool call, answered by the server" || fail "MCP allowed call: ${OUT:0:300}"
+  rpc 4 tools/call '{"name":"delete_repo","arguments":{}}'
+  grep -q '"isError":true' <<<"${OUT}" && grep -q "relay-demo" <<<"${OUT}" && ! grep -q "mock ran" <<<"${OUT}" &&
+    pass "MCP: delete_repo refused at the relay, as a tool error naming the profile" || fail "MCP denied call: ${OUT:0:300}"
+  rpc 5 tools/call '{"name":"summarize","arguments":{}}'
+  grep -q "mock ran summarize" <<<"${OUT}" && ! grep -q "sampling/createMessage" <<<"${OUT}" &&
+    pass "MCP: the server's sampling request cut from its event stream, its result kept" || fail "MCP sampling: ${OUT:0:400}"
+
   # A turn, with the relay as the agent's base URL (the template's).
   from=$(${K} -n "${TARGET_NS}" logs deploy/mockmodel 2>/dev/null | wc -l)
   RUN_MAX=180 run_cmd agent-turn claude-code "MOCK-RUN: curl -s ${SECRET}"
@@ -741,6 +763,13 @@ relay_checks() {
   grep -qE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/chat/completions allow ask-chat .*via the relay; ask \S+: approved" "${WORK}/tl-relay.txt" &&
     grep -qE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/chat/completions deny ask-chat .*via the relay; ask \S+: denied" "${WORK}/tl-relay.txt" &&
     pass "both asks, approved and denied, with who decided" || fail "the timeline lacks the asks"
+  # By the server's host, as the MCP events name it.
+  local mcph="mcp.${TARGET_NS}.svc.cluster.local"
+  grep -qE "^mcp ${mcph} tools/call delete_repo deny" "${WORK}/tl-relay.txt" &&
+    grep -qE "^mcp ${mcph} tools/call search allow" "${WORK}/tl-relay.txt" &&
+    grep -qE "^mcp ${mcph} sampling/createMessage - deny" "${WORK}/tl-relay.txt" &&
+    pass "the MCP decisions in its timeline: delete_repo and sampling refused, search allowed" ||
+    fail "the timeline lacks the MCP decisions: $(grep '^mcp ' "${WORK}/tl-relay.txt" | head -5 | tr '\n' ';')"
   grep -q "^http GET ${TARGET} 80 /secret deny no-secret" "${WORK}/tl-relay.txt" &&
     pass "and the tool's GET /secret, refused at the gateway as before" || fail "the timeline lacks the tool's refused request"
   grep -q "^http \S* clovisor.${NS}" "${WORK}/tl-relay.txt" &&

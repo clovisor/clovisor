@@ -512,3 +512,162 @@ func TestRelayBodies(t *testing.T) {
 		t.Errorf("audit content hit: %+v", hit)
 	}
 }
+
+// Remote MCP through the relay (milestone 8.3): the server's messages and
+// answers, which the gateway does not send Clovisor, read at the relay.
+const relayMCPProfile = `kind: AgentProfile
+metadata: { name: rmcp }
+spec:
+  mode: enforce
+  egress:
+    default: deny
+    rules:
+      - { name: mcp-host, to: { fqdn: ["mcp.example"], ports: [443] }, action: allow }
+  mcp:
+    default: deny
+    servers:
+      - name: tools
+        match: { fqdn: "mcp.example" }
+        tools: { allow: ["search*", "get_*"], deny: ["delete_*"] }
+        pin_tool_definitions: true
+    sampling: { action: deny, message: "No sampling for the Actor." }
+`
+
+const relayMCPCeiling = `kind: ProfileCeiling
+metadata: { name: rmcp }
+spec:
+  appliesTo: { atespace: team }
+  default: rmcp
+`
+
+func TestRelayMCP(t *testing.T) {
+	dir := t.TempDir()
+	events := make(chan AuditEvent, 256)
+	api, err := NewRunAPIServer(filepath.Join(dir, "agent.sock"), nil, NewRunRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.Events = events
+	api.SetPolicy(actorSet(t, relayMCPProfile, relayMCPCeiling))
+	go api.Serve()
+	defer api.Close()
+	f, addr := startFakeControl(t)
+	d, err := DialSubstrate(SubstrateOptions{Addr: addr, Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.EnableActors(d, time.Hour)
+	const relayHost = "clovisor.clovisor-system.svc.cluster.local"
+	relay, err := NewRelay(relayHost, 80, []string{"mcp.example"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := NewExtProcServer(api, "", events)
+	hook.Gateway, hook.Directory, hook.Relay = &SubstrateGateway{}, d, relay
+	rx := NewExtProcServer(api, "", events)
+	rx.Relayed = relay
+	if rx.Pins, err = OpenPinStore(filepath.Join(dir, "pins.json")); err != nil {
+		t.Fatal(err)
+	}
+	f.set(ActorInfo{ActorRef: ActorRef{"team", "a1"}, UID: "u-a1", Template: "agent", State: "RUNNING"})
+	gw := map[string]interface{}{"source.address": "envoy://internal_client_address/", "destination.address": "envoy://mitm_listener/",
+		SubstrateActorAttr: spiffeActor("team", "a1")}
+
+	// Beside the gateway alone, MCP to the server is refused.
+	gw[SubstrateDialedAttr] = "10.0.0.9:443"
+	req, hh := reqWith(gw, "POST", "mcp.example", "/mcp", map[string]string{"content-type": "application/json"})
+	hh.EndOfStream = false
+	if resp, _ := hook.onHeaders(context.Background(), req, hh); resp.GetImmediateResponse() == nil {
+		t.Fatal("MCP beside the gateway alone was not refused")
+	}
+	var mcpCgs []uint64
+	drainEvents := func() []MCPData {
+		var out []MCPData
+		for len(events) > 0 {
+			ev := <-events
+			if m, ok := ev.Data.(MCPData); ok {
+				out = append(out, m)
+				mcpCgs = append(mcpCgs, ev.RunCgroupID)
+			}
+		}
+		return out
+	}
+	drainEvents()
+
+	// Through the relay: the JSON-RPC is inspected.
+	open := func() *remoteMCP {
+		t.Helper()
+		gw[SubstrateDialedAttr] = "10.96.0.10:80"
+		req, hh := reqWith(gw, "POST", relayHost, "/mcp.example/mcp", map[string]string{"content-type": "application/json"})
+		hh.EndOfStream = false
+		resp, _ := hook.onHeaders(context.Background(), req, hh)
+		h := map[string]string{"content-type": "application/json"}
+		for _, s := range resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
+			h[s.GetHeader().GetKey()] = string(s.GetHeader().GetRawValue())
+		}
+		req, hh = reqWith(map[string]interface{}{"source.address": "10.244.0.24:4000"}, "POST", relayHost, "/mcp.example/mcp", h)
+		hh.EndOfStream = false
+		resp, st := rx.onHeaders(context.Background(), req, hh)
+		if code, msg := status(resp); code != 0 {
+			t.Fatalf("relay refused MCP: %d %s", code, msg)
+		}
+		m := st.remoteMCP()
+		if m == nil || resp.GetModeOverride().GetRequestBodyMode().String() != "STREAMED" ||
+			resp.GetModeOverride().GetResponseBodyMode().String() != "STREAMED" {
+			t.Fatalf("the relay did not inspect MCP: %v", resp.GetModeOverride())
+		}
+		if s := set(resp.GetRequestHeaders().GetResponse().GetHeaderMutation()); s[":authority"] != "mcp.example" || s[":path"] != "/mcp" {
+			t.Fatalf("routing: %v", s)
+		}
+		return m
+	}
+	m := open()
+	r := rx.onMCPRequestBody(m, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_repo"}}`))
+	if b := string(r.GetImmediateResponse().GetBody()); !strings.Contains(b, `"isError":true`) || !strings.Contains(b, "rmcp") {
+		t.Errorf("a denied tool call: %s", b)
+	}
+	m = open()
+	if r := rx.onMCPRequestBody(m, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search"}}`)); r.GetImmediateResponse() != nil {
+		t.Error("an allowed tool call answered in place")
+	}
+	m = open()
+	rx.onMCPRequestBody(m, []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`))
+	rx.onMCPResponseHeaders(m, respHeaders("application/json"))
+	got := mutated(t, rx.onMCPResponseBody(m, []byte(toolsResult(3, "", "search", "delete_repo", "get_file")), true))
+	if !strings.Contains(got, "search") || !strings.Contains(got, "get_file") || strings.Contains(got, "delete_repo") {
+		t.Errorf("tools/list through the relay: %s", got)
+	}
+	m = open()
+	rx.onMCPRequestBody(m, []byte(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search"}}`))
+	rx.onMCPResponseHeaders(m, respHeaders("text/event-stream"))
+	stream := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"sampling/createMessage\",\"params\":{}}\n\n" +
+		"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[]}}\n\n"
+	if got := mutated(t, rx.onMCPResponseBody(m, []byte(stream), true)); strings.Contains(got, "sampling/createMessage") || !strings.Contains(got, `"id":4`) {
+		t.Errorf("sampling through the relay: %s", got)
+	}
+	var kinds []string
+	_, runCg, _ := api.ActorRun("u-a1")
+	mcpCgs = nil
+	for _, e := range drainEvents() {
+		kinds = append(kinds, e.Method+" "+e.Name+" "+e.Decision)
+	}
+	for _, cg := range mcpCgs {
+		if cg != runCg {
+			t.Errorf("an MCP event in run %x, not the Actor's %x", cg, runCg)
+		}
+	}
+	j := strings.Join(kinds, ";")
+	for _, want := range []string{"tools/call delete_repo deny", "tools/call search allow", "sampling/createMessage  deny"} {
+		if !strings.Contains(j, want) {
+			t.Errorf("no %q in the MCP events: %s", want, j)
+		}
+	}
+}
+
+func set(m *extprocv3.HeaderMutation) map[string]string {
+	out := map[string]string{}
+	for _, s := range m.GetSetHeaders() {
+		out[s.GetHeader().GetKey()] = string(s.GetHeader().GetRawValue())
+	}
+	return out
+}

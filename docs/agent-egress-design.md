@@ -138,6 +138,7 @@ place:
 | 8.0 spikes: through the gateway to a relay in the cluster, the hook's run header arrives (replacing a forged one, though other `x-clovisor-*` headers pass), bodies arrive whole (8 MB), streams are not buffered, requests are held for 130 s, and only the gateway can reach the relay. A relay with its own certificate fails the gateway's check. All four agents ran a turn with the relay as their base URL. | [8.0 spike results](#80-spike-results-2026-11-30) |
 | 8.1 the relay: an Envoy in Clovisor's pod, named by an Actor's base URL. The gateway's hook verifies the Actor, strips its `x-clovisor-*` headers and signs its run into the request (HMAC over run, method, authority, path; 30 s); the relay's ext_proc takes the run from that alone and decides the request against the upstream the path names, as explicit mode on a node, then routes it there. Recorded once, `via the relay`. Found: a cached NotFound refused an Actor created again under a deleted one's name; no longer cached. | [8.1 status](#81-status-2026-11-30) |
 | 8.2 body rules for Actors, through the relay: content rules, model lists, budgets and held asks enforced as on a node, and real would-denies under audit. Asks on Actors' requests decided by the node agent's user from Clovisor's pod. The ActorTemplate receipt places relayed rules at the relay (`--relay-upstreams`). A `relay-demo` profile and template in the kind e2e. | [8.2 status](#82-status-2026-11-30) |
+| 8.3 remote MCP for Actors, through the relay: tool policy, `tools/list` filtering and pinning, and sampling control, as for remote MCP on a node. The receipt places relayed MCP servers at the relay. The scripted model serves MCP under a host of its own in the kind e2e. | [8.3 status](#83-status-2026-11-30) |
 
 ---
 
@@ -6111,6 +6112,55 @@ Found on the way:
 
 Still to do:
 - 8.3: remote MCP through the relay, and its receipt placements;
+- 8.4: replicas;
+- the spend summary could count budget refusals with the spend.
+
+#### 8.3 status (2026-11-30)
+
+Implemented:
+- **Remote MCP through the relay.** As with body rules, no new decision
+  code: an MCP server whose host the relay serves, named in the agent's
+  MCP config through the relay, is governed as remote MCP is on a node.
+  Tool calls are decided by the server rule (a refusal is a JSON-RPC
+  tool error naming the profile), `tools/list` is filtered and pinned,
+  and sampling requests in the server's event streams are decided.
+- **The receipt** places a remote server's rule, the MCP default and
+  sampling at the relay when the relay serves every remote server's
+  host. A stdio server stays `not enforced`. An egress rule is placed
+  by its hosts, whatever its name (one named `mcp-server` was first taken
+  for an MCP row).
+- **The scripted model is an MCP server too** (`/mcp`: `search`,
+  `get_file`, `delete_repo`, and `summarize`, whose answer is an event
+  stream with a sampling request first), under a Service name of its own
+  (`mcp.egress-target`). An MCP rule matches a host: a model API on the
+  same host would be read as MCP.
+- **`relay-demo`** gains an MCP server rule (`delete_*` denied, pinned)
+  and `sampling: deny`.
+
+Tests:
+- `TestRelayMCP`: beside the gateway alone, a request to the MCP server
+  is refused; through the relay, the same request is inspected (bodies
+  and responses streamed), routed to the server; `delete_repo` refused as
+  a tool error, `search` passed, `tools/list` filtered, a sampling
+  request cut from an event stream. Each decision is in the Actor's run.
+  With MCP rules looked up by the relay's name rather than the
+  upstream's, it fails.
+- `TestActorReceiptRelay`: the server, default and sampling rows at the
+  relay; an egress rule named `mcp-host` placed as an egress rule.
+- `make substrate-e2e` on kind (arm64, Claude Code only), 70 of 70 (the
+  first run, 69: the timeline check below). Through the relay,
+  `initialize`, a filtered `tools/list`, `search` answered,
+  `delete_repo` refused as a tool error naming `relay-demo`, and
+  `summarize`'s sampling request cut, its result kept; each decision in
+  the timeline.
+
+Found on the way:
+- **The timeline names a remote MCP server by its host,** not the rule
+  that governs it; the e2e first looked for the rule's name.
+
+Still to do:
+- an agent's own MCP client through the relay (Claude Code with an
+  `http` server in its MCP config), not only curl;
 - 8.4: replicas;
 - the spend summary could count budget refusals with the spend.
 

@@ -13,6 +13,10 @@
 // result comes back, it answers -done. Every request is logged: path,
 // model, the tools offered, and the tool results the agent sent back.
 //
+// It is also a remote MCP server at /mcp (streamable HTTP; milestone 8.3):
+// tools search, get_file, delete_repo and summarize, whose call answers
+// with an event stream holding a sampling request first.
+//
 //	mockmodel -listen :8080 [-cert c -key k] -cmd 'curl -s https://origin.test/allowed'
 package main
 
@@ -54,6 +58,8 @@ func route(w http.ResponseWriter, r *http.Request) {
 	json.Unmarshal(body, &req)
 	p := r.URL.Path
 	switch {
+	case p == "/mcp":
+		mcp(w, r, req)
 	case strings.HasSuffix(p, "/chat/completions"):
 		openai(w, req)
 	case strings.HasSuffix(p, "/responses"):
@@ -414,4 +420,57 @@ func responses(w http.ResponseWriter, req map[string]any) {
 	}
 	ev("response.output_item.done", map[string]any{"output_index": 0, "item": item})
 	ev("response.completed", map[string]any{"response": resp("completed", []any{item})})
+}
+
+// mcp is a remote MCP server, enough for the relay's tests: initialize,
+// tools/list, and tools/call, whose summarize answers with an event stream
+// that asks the client for sampling before its result.
+func mcp(w http.ResponseWriter, r *http.Request, req map[string]any) {
+	method, _ := req["method"].(string)
+	id, hasID := req["id"]
+	logReq("mcp "+method, req, "")
+	if r.Method != http.MethodPost || method == "" {
+		http.Error(w, "POST a JSON-RPC request", http.StatusBadRequest)
+		return
+	}
+	if !hasID {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	var result any
+	switch method {
+	case "initialize":
+		w.Header().Set("Mcp-Session-Id", "mock-session")
+		result = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": map[string]any{}},
+			"serverInfo": map[string]any{"name": "mockmodel", "version": "1"}}
+	case "tools/list":
+		var ts []map[string]any
+		for _, n := range []string{"search", "get_file", "delete_repo", "summarize"} {
+			ts = append(ts, map[string]any{"name": n, "description": "the mock's " + n, "inputSchema": map[string]any{"type": "object"}})
+		}
+		result = map[string]any{"tools": ts}
+	case "tools/call":
+		params, _ := req["params"].(map[string]any)
+		name, _ := params["name"].(string)
+		result = map[string]any{"content": []map[string]any{{"type": "text", "text": "mock ran " + name}}}
+		if name == "summarize" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			sampling, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "srv-1", "method": "sampling/createMessage",
+				"params": map[string]any{"maxTokens": 50, "messages": []map[string]any{
+					{"role": "user", "content": map[string]any{"type": "text", "text": "Summarize the repository"}}}}})
+			done, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+			fmt.Fprintf(w, "event: message\ndata: %s\n\n", sampling)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			fmt.Fprintf(w, "event: message\ndata: %s\n\n", done)
+			return
+		}
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32601, "message": "unknown method"}})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 }
