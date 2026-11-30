@@ -1,13 +1,15 @@
 # Clovisor II — An Agent Egress Control & Audit Engine
 
 **Status:** Phases 1 (audit), 2 (explicit proxy and MCP), 3 (transparent
-mode on Linux), 4 (kernel enforcement) and 5 (content, limits, budgets and
-approvals) implemented ·
-**Date:** 2026-11-14, revised 2026-11-24 · **Repo:** `clovisor` ·
+mode on Linux), 4 (kernel enforcement), 5 (content, limits, budgets and
+approvals), 6 (restart recovery and TLS visibility) and 7 (real agents,
+hardening, and Kubernetes with Agent Substrate) implemented; Phase 8
+planned ·
+**Date:** 2026-11-14, revised 2026-11-30 · **Repo:** `clovisor` ·
 **Operating it:** [operator guide](operator-guide.md)
 
 > A design study on repointing Clovisor's architecture from Istio service-mesh
-> observability toward egress control and audit for AI agents. Phases 1 to 5
+> observability toward egress control and audit for AI agents. Phases 1 to 7
 > are implemented ([§10](#10-build-order)). Open questions are
 > collected in [§12](#12-open-questions). The 2026-11-19 design review and what
 > it changed are summarized under [Revision history](#revision-history).
@@ -127,6 +129,12 @@ place:
 | Phase 7 planned: validation against the agents people run (Claude Code, Codex, Gemini CLI, OpenCode, a LangGraph server, the OpenAI Agents SDK) and hardening; then Kubernetes through Agent Substrate, with Actor identity and Clovisor as its egress policy point. Kernel constructs for identity beyond cgroups weighed; sandboxes (gVisor has no eBPF; microVMs do, inside the guest) set what the kernel layer can see. | [Phase 7 plan](#phase-7-plan-2026-11-25) |
 | 7.0 spikes: Codex, Gemini CLI, OpenCode and Claude Code work under Clovisor in both modes, termination included, and each reaches hosts besides its model; LangGraph sessions share one run, and credential identity splits but does not nest them; gVisor Runtime Monitoring is a feasible audit source, unable to refuse; Agent Substrate runs, keys tunnels with `envoy.hashable_string`, keeps Actors' UIDs across moves, and has no hook for a second policy point. 7.1 to 7.5 revised. | [7.0 spike results](#70-spike-results-2026-11-26) |
 | 7.1 agent validation: four agents pinned by a lockfile and installed by `npm ci` into a cached volume; asserted audit, learn and check, enforce and narration checks in both suites; operator guide on coding agents. Found: check replayed TLS plaintext on 443 whatever its port. | [7.1 status](#71-status-2026-11-26) |
+
+### 2026-11-30 — Phase 8 plan
+
+| Change | Where |
+|---|---|
+| Spike: a header from Clovisor's hook cannot steer Substrate's gateway, which fixes the dial before the hook runs, but it reaches the upstream the Actor dialed, replacing one the Actor forged. Phase 8 planned around a relay in the Clovisor pod: the agents' base URLs name it, the hook signs the Actor's run into each request, and Clovisor's `ext_proc` sees bodies, responses and MCP messages there. | [Phase 8 plan](#phase-8-plan-2026-11-30) |
 
 ---
 
@@ -1547,6 +1555,7 @@ The table is history. The legacy code is in commit `6e4a215` and earlier.
 | **5** | Budgets (stateful), content policy, ask-mode with a human approval UI, MCP sampling control, opt-in SNI-forwarded QUIC. | Higher |
 | **6** | Restart recovery, then TLS uprobes for visibility without termination. *Revised 2026-11-24: restart recovery added* ([Phase 6 plan](#phase-6-plan-2026-11-24)). | Low |
 | **7** | Validation against real agents and hardening; then Kubernetes: Actor identity and Clovisor as Agent Substrate's egress policy point. *New 2026-11-25* ([Phase 7 plan](#phase-7-plan-2026-11-25)). | Low on nodes; new on Kubernetes |
+| **8** | Bodies, responses, asks and MCP for Actors: a relay in the Clovisor pod that the agents' base URLs name, told the Actor's run by the gateway hook. *New 2026-11-30* ([Phase 8 plan](#phase-8-plan-2026-11-30)). | New in the data path of Actors' model calls |
 
 **Why this order.** The original order put the proxy at Phase 3 and MCP at
 Phase 5, behind kernel enforcement. That front-loaded the least novel part
@@ -5675,11 +5684,11 @@ Implemented:
   atespace ceiling. The template trusts the gateway's CA. The scripted
   model runs in the cluster on plain HTTP, port 80, so its calls go
   through Substrate's cleartext chain.
-- **CI:** `.github/workflows/substrate.yml`, weekly and by hand, on
-  GitHub's x86_64 runner, as Substrate's own kind e2e runs: setup, then
-  the e2e. Image builds now use `docker buildx build --push`, which
-  works with any builder, including CI's container builder with
-  GitHub's cache.
+- **CI:** `.github/workflows/substrate.yml`, weekly, by hand, and on a
+  push that changes the workflow, on GitHub's x86_64 runner, as
+  Substrate's own kind e2e runs: setup, then the e2e. Image builds now
+  use `docker buildx build --push`, which works with any builder,
+  including CI's container builder with GitHub's cache.
 - **The ActorTemplate receipt** (`agentctl explain --actor
   ATESPACE/TEMPLATE <policy>`): the ceiling an Actor of the template
   gets, and why; its profile; and each rule's place beside Substrate's
@@ -5705,7 +5714,8 @@ Tests:
   refusal in the sink's counters.
 - `make check`, and `-race` on the new paths.
 - `make substrate-e2e` on kind (arm64): 70 passed, including the 33 of
-  7.5. New:
+  7.5. The same 70 passed in CI on x86_64 (run 46249641858, at 39f44f3,
+  2026-11-29, 21 minutes, setup included). New:
   - Clovisor scaled to zero and back: the new pod restored the Actor's
     run, the Actor's requests continued in it, and its one timeline has
     both allows, marked restored;
@@ -5766,14 +5776,144 @@ Found on the way:
 - **A partial timeline is not an ended one.** The e2e read the timeline
   of a run restored after the restart before the run ended, and found
   only the first half. It now waits for `ended_at`.
+- **CI took three runs to start.** A `workflow_dispatch` workflow can be
+  started only once it is on the default branch, so the workflow also
+  runs on a push that changes it. `actions/setup-go` sets
+  `GOTOOLCHAIN=local`, overriding the job's environment, so go would not
+  fetch the Go 1.27 that Substrate's `go.mod` needs: the workflow asks
+  setup-go for 1.27 itself. The receipt and the audit-mode change came
+  after that run: the regular CI passed both, and the kind e2e has not
+  run on them in CI yet.
 
 Still to do:
-- the CI workflow has not run yet;
 - more than one replica, with runs shared or sticky by Actor;
-- what 7.4 and 7.5 left: bodies and responses from Substrate's hook, the
-  MCP gateway for Actors, more syscalls in the
-  sandbox audit, and the upstream asks;
+- what 7.4 and 7.5 left: bodies and responses for Actors, and the MCP
+  gateway for Actors (the [Phase 8 plan](#phase-8-plan-2026-11-30)); more
+  syscalls in the sandbox audit; and the upstream asks;
 - the `LICENSE` file.
+
+### Phase 8 plan (2026-11-30)
+
+Phase 7 put Clovisor beside Agent Substrate's egress gateway, which sends
+it request headers only. What an Actor's profile needs a body, a response
+or a person for is refused there (or, under audit, recorded as a
+would-deny): content rules, model lists, budgets, `ask`, and every MCP
+rule. Phase 8 gives Clovisor those requests whole, without asking more of
+Substrate than it has.
+
+#### What shapes the plan
+
+1. **The spike: a header cannot steer the gateway, but it reaches the
+   upstream (2026-11-30).** The question was whether Clovisor's hook can
+   send an Actor's request to an in-cluster upstream of Clovisor's
+   choosing. From Substrate's gateway config (`atenet-egress.yaml` and
+   `ate-setup`'s hook, at 7319f1af):
+   - **The dial is fixed before the hook runs.** Substrate's sidecar
+     answers with `dev.ate.egress:dial` and `:host`; a `set_filter_state`
+     filter copies the host into `envoy.upstream.dynamic_host`, and the
+     forward proxy cluster dials that. The hook comes after both. Every
+     route goes to the same forward proxy cluster, so a header that makes
+     Envoy match the route again changes nothing.
+   - **The hook cannot rewrite the destination.** Its `mutation_rules`
+     disallow system headers (`:authority`, `host`), and it has no
+     `metadata_options`, so dynamic metadata it returns is dropped.
+   - **It cannot ask for bodies.** It has no `allow_mode_override`, so
+     Envoy ignores a hook's `mode_override`.
+
+   On kind, with a throwaway build whose hook set `x-clovisor-run` on
+   allowed requests, a sandbox Actor fetched whoami, which echoes its
+   request headers:
+   - whoami got `X-Clovisor-Run: fea7af528f0f`, the Actor's run in
+     `agentctl events`;
+   - when the Actor sent its own `x-clovisor-run: forged`, the hook's
+     value replaced it (`OVERWRITE_IF_EXISTS_OR_ADD`), and its other
+     headers passed unchanged;
+   - the request came from the gateway pod's address, so a destination
+     can admit the gateway alone.
+
+   So Clovisor cannot redirect what an Actor sends. It can be what the
+   Actor sends to: a relay in the cluster that the Actor's model and MCP
+   base URLs name, reached through the gateway's cleartext chain, and
+   told by the hook which verified run each request is.
+2. **The relay is Clovisor's explicit mode, with another identity.** On a
+   node, explicit mode is Envoy with Clovisor's `ext_proc` seeing
+   everything: bodies streamed with their caps (5.0), responses (budgets,
+   5.4), held asks (5.5), MCP messages and event streams (Phase 2 and
+   5.5). The relay is that Envoy, as a reverse proxy, with the run taken
+   from the hook's signed header in place of a proxy credential. Its
+   route configs already strip every `x-clovisor-*` header before an
+   origin sees it ([2.7](#27-status-portability-and-tests-2026-11-21)).
+3. **From the config, not yet measured:**
+   - **Asks can be held.** The hook's 2s `message_timeout` bounds the
+     hook's own answer; the cleartext route's timeout is `0s`, so the
+     gateway waits for the relay as long as the relay holds a request.
+   - **Streams pass.** Model streams and MCP event streams are responses
+     on the same route, with no timeout.
+   - **The relay must be plain HTTP.** The terminated chain checks
+     upstream certificates against the public roots
+     (`/etc/ssl/certs/ca-certificates.crt`), so an in-cluster relay with
+     a cluster CA's certificate would fail there. The cleartext chain is
+     the one the scripted model already uses (7.6), on port 80.
+4. **What it costs.**
+   - **Substrate no longer sees the model's host.** The Actor's
+     `EgressPolicy` allows the relay; the relay, not the gateway, dials
+     the model. Substrate's record of the Actor's egress shows the relay,
+     and its credential injection does not apply to what goes through
+     it. Clovisor's timeline has the real host, as it does today.
+   - **The Clovisor pod gets egress of its own.** It reaches the model
+     hosts the relay serves, and nothing else should: an egress
+     NetworkPolicy, and a relay that dials only hosts it is configured
+     for.
+   - **Clovisor is in the data path of model calls.** It already fails
+     closed beside the gateway; through the relay, a Clovisor outage
+     stops the Actor's model calls, not only its decisions. Replicas
+     (8.4) are what answers that.
+   - **The agent must be configured.** The relay works for what the
+     agent sends to its base URLs. The four agents take one, as 7.6's
+     turns use it (Claude Code's `ANTHROPIC_BASE_URL`, Codex's
+     `base_url`, Gemini CLI's `GOOGLE_GEMINI_BASE_URL`, OpenCode's
+     provider `baseURL`); what they
+     reach besides (7.6) still goes to the gateway, decided on headers.
+5. **The identity header must be unforgeable where it travels.** The
+   Actor never sees it: the hook adds it after the request leaves the
+   Actor, and replaces one the Actor sent. Between the gateway and the
+   relay it is cleartext in the cluster. The relay admits the gateway's
+   pods only (a NetworkPolicy), and the header carries an HMAC over the
+   run, the Actor's UID, the method, authority and path, and a timestamp,
+   with a key only the Clovisor pod holds. A relay request without a valid
+   one is refused.
+
+#### Milestones
+
+| # | Milestone | Delivers | Useful alone because |
+|---|---|---|---|
+| **8.0** | Spikes | On kind: an Actor's request through the gateway to an Envoy in the Clovisor pod, then to the scripted model, with the body and response at Clovisor's `ext_proc`. A model stream, an MCP event stream, and a request held past 2s, through both. The relay's NetworkPolicy, with a request from another pod refused. Each agent's base URL with a path prefix (`…/relay/api.anthropic.com`). A cluster-CA relay on the terminated chain, expected to fail. | Settles 3 and the base URLs before code depends on them. |
+| **8.1** | The relay | Envoy in the Clovisor pod as a reverse proxy, with Clovisor's `ext_proc` in full mode, configured from the policy ConfigMap: each upstream the relay serves, by path prefix (`/api.anthropic.com/…`), dialed over TLS from the pod. The hook, for a request to the relay, decides it against the upstream the prefix names, signs the run into it, and leaves the body to the relay. The relay checks the signature, and refuses unsigned, stale or mismatched requests. | Actors' model calls reach Clovisor whole, in the Actor's run. |
+| **8.2** | Body rules for Actors | Content rules, model lists, budgets (charged from responses, streamed or not) and held asks, for what goes through the relay, as on a node. Under audit, real would-denies in place of `(needs the body)`. The ActorTemplate receipt places each rule: at the relay, on headers at the gateway, refused, or not enforced, and says which hosts the relay serves. | The rules 7.6 refuses beside the gateway are enforced for Actors. |
+| **8.3** | MCP for Actors | Remote MCP servers through the relay: tool policy, `tools/list` pinning, sampling control, narrated refusals, as Phase 2 and 5.5 have them for remote MCP on nodes. | Tool-level policy, Clovisor's distinctive part, reaches Actors. |
+| **8.4** | Replicas | More than one Clovisor replica. The gateway and the relay may reach any replica, so a run's state (grants, counters, held asks) is shared, or each Actor's requests go to one replica (consistent hashing on its UID, in the gateway's cluster and the relay's Service). The signing key in a Secret. Budgets' consistency model ([§12](#12-open-questions), question 1). | Clovisor in the data path stops being a single point of failure. |
+| **8.5** | Tests and docs | The kind e2e with the four agents through the relay: a content rule, a model list, a budget, an ask, an MCP tool refused, each narrated to the agent. Operator guide §17: the relay, the agents' base URLs, the Actor's EgressPolicy for it, the NetworkPolicies. | Phase 8 ships. |
+
+Order: 8.0 first. 8.1, then 8.2 and 8.3 in either order. 8.4 can follow
+8.1 at any point, and is needed before the relay is recommended for
+production. 8.5 last. If 8.0 finds the gateway does not wait for a held
+request, asks stay refused for Actors and 8.2 ships without them.
+
+#### Proposed decisions
+
+- **The relay is opt-in, per upstream.** Without it, Actors are decided
+  on headers as in Phase 7. An operator lists the upstreams the relay
+  serves, and points the agents' base URLs at it.
+- **The relay never widens what Substrate allows.** It serves only what
+  is configured for it, and a request through it is decided by the
+  Actor's profile against the real host, as if it had gone direct.
+- **No dependency on Substrate changing.** The relay needs nothing from
+  Substrate beyond the hook it has. The upstream asks stay worth filing:
+  the dialed address (the patch 7.4 carries), and request bodies and
+  responses in the hook, which would let Clovisor enforce body rules
+  without the relay, and keep Substrate's view of the model's host.
+- **Kept from Phase 7:** more syscalls in the sandbox audit, the
+  micro-VM sandbox audit, and the x86 BPF LSM run, outside Phase 8.
 
 ---
 
