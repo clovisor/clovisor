@@ -23,6 +23,10 @@ type ActorReceipt struct {
 	// Binding is what an Actor of the template is granted; nil if no
 	// ceiling covers it.
 	Binding *Binding
+	// Relayed are the hosts Clovisor's relay serves (milestone 8.2), for
+	// agents whose base URL names it: rules on them are enforced there,
+	// whole, as on a node.
+	Relayed []string
 }
 
 // Gateway placements: what Clovisor does with a rule beside Substrate's
@@ -36,7 +40,9 @@ const (
 	gwWould       = "would deny"
 	gwWouldBodies = "would deny with a body"
 	gwNotHere     = "not enforced"
-	gwKernelNo    = "no kernel part beside the gateway: the sandbox is gVisor's, and its egress Substrate's"
+	// Through the relay (milestone 8.2), what goes there is decided whole.
+	gwRelay    = "Clovisor, at the relay"
+	gwKernelNo = "no kernel part beside the gateway: the sandbox is gVisor's, and its egress Substrate's"
 )
 
 // ResolveActor binds an Actor of atespace and template, as the node agent
@@ -79,6 +85,11 @@ func (r *ActorReceipt) Write(w io.Writer) error {
 	p("            (tls_passthrough rules) never reaches Clovisor.")
 	p("Narration   a 403 whose JSON body and x-clovisor-denial header carry the rule's message.")
 	p("Failing     closed: with Clovisor down, the gateway refuses the Actor's requests (500).")
+	if len(r.Relayed) > 0 {
+		p("Relay       for %s, named in the agent's base URL", strings.Join(r.Relayed, ", "))
+		p("            (http://<relay>/<host>/<path>): those requests reach Clovisor whole, and are")
+		p("            decided as on a node, bodies, responses and held asks included.")
+	}
 	p("")
 	p("Profile     %s@%s", cp.Name, cp.Profile.ShortVersion())
 	switch cp.Mode {
@@ -97,9 +108,29 @@ func (r *ActorReceipt) Write(w io.Writer) error {
 	for _, cr := range cp.Rules {
 		rules[cr.Name] = cr
 	}
-	refused, would, unenforced := 0, 0, 0
+	contents := map[string]*compiledContent{}
+	for _, cc := range cp.content {
+		contents["content/"+cc.name] = cc
+	}
+	relayed := map[string]bool{}
+	for _, h := range r.Relayed {
+		relayed[NormalizeHost(h)] = true
+	}
+	refused, would, unenforced, partial := 0, 0, 0, 0
 	for _, pl := range cp.Placements {
 		where, note := gatewayPlacement(cp, pl, rules[pl.Rule])
+		var hosts []hostPattern
+		if cr := rules[pl.Rule]; cr != nil {
+			hosts = cr.hosts
+		} else if cc := contents[pl.Rule]; cc != nil {
+			hosts = cc.hosts
+		}
+		if all, some := relayedHosts(hosts, relayed); all && where != gwNotHere {
+			where, note = gwRelay, relayNote(cp, pl, rules[pl.Rule])
+		} else if len(some) > 0 && (where == gwRefused || where == gwBodies) {
+			note += "; at the relay for " + strings.Join(some, ", ")
+			partial++
+		}
 		if cp.Mode == ModeAudit {
 			switch where {
 			case gwRefused:
@@ -131,6 +162,10 @@ func (r *ActorReceipt) Write(w io.Writer) error {
 		p("Would deny: the profile is audit-only, so what these rules need the body, a")
 		p("response or a person for passes, recorded in the run as a would-deny: enforced,")
 		p("it would be refused for want of them.")
+	}
+	if partial > 0 {
+		p("At the relay for some hosts: requests to those through the relay are decided")
+		p("whole; to the others, as the row says.")
 	}
 	if unenforced > 0 {
 		p("Not enforced: these rules need the node's kernel, or its local MCP gateway. Where")
@@ -198,4 +233,60 @@ func gatewayPlacement(cp *CompiledProfile, pl Placement, cr *compiledRule) (wher
 		notes = append(notes, "rate counted per request")
 	}
 	return gwHeaders, strings.Join(notes, "; ")
+}
+
+// relayedHosts reports whether every host a rule names is one the relay
+// serves, and which of them are. A wildcard or an address is not: the
+// relay serves names.
+func relayedHosts(hosts []hostPattern, relayed map[string]bool) (all bool, some []string) {
+	if len(hosts) == 0 || len(relayed) == 0 {
+		return false, nil
+	}
+	all = true
+	for _, h := range hosts {
+		if h.exact != "" && relayed[h.exact] {
+			some = append(some, h.exact)
+		} else {
+			all = false
+		}
+	}
+	return all, some
+}
+
+// relayNote says what the relay does with a rule whose hosts it serves.
+func relayNote(cp *CompiledProfile, pl Placement, cr *compiledRule) string {
+	rule := pl.Rule
+	switch {
+	case strings.HasPrefix(rule, "content/"):
+		return "request bodies and query strings read at the relay"
+	case cr == nil:
+		return strings.Join(pl.Notes, "; ")
+	}
+	var notes []string
+	switch {
+	case cr.Action == ActionAsk && cr.ask != nil:
+		then := "deny"
+		if cr.ask.allowOnTimeout {
+			then = "allow"
+		}
+		notes = append(notes, fmt.Sprintf("held at the relay for a person (agentctl pending, approve, deny); after %s, %s", cr.ask.timeout, then))
+	case cr.Action == ActionAsk:
+		notes = append(notes, "held at the relay for a person")
+	}
+	if cr.models != nil {
+		notes = append(notes, "its model read from the body at the relay")
+	}
+	if cr.budget != nil {
+		notes = append(notes, "charged from the responses' usage at the relay")
+	}
+	if cr.http != nil {
+		notes = append(notes, "host, method and path")
+	}
+	if cr.Action == ActionDeny && cr.Message != "" {
+		notes = append(notes, "narrated: "+cr.Message)
+	}
+	if len(notes) == 0 {
+		notes = append(notes, "host and port")
+	}
+	return strings.Join(notes, "; ")
 }

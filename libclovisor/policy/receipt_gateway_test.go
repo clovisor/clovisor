@@ -190,3 +190,39 @@ func TestActorReceipt(t *testing.T) {
 		t.Errorf("uncovered Actor: %v\n%s", err, b.String())
 	}
 }
+
+// With the relay (milestone 8.2): rules whose hosts it serves are enforced
+// there, whole; a rule on some of them says so, and keeps its place for
+// the rest.
+func TestActorReceiptRelay(t *testing.T) {
+	s := gatewaySet(t)
+	r, err := s.ResolveActor("team", "coder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Relayed = []string{"api.example.com", "llm.example.com", "pypi.org"}
+	var b strings.Builder
+	if err := r.Write(&b); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	t.Log("\n" + out)
+	for rule, want := range map[string]string{
+		"model":            "Clovisor, at the relay +its model read from the body at the relay; host, method and path$",
+		"spend":            "Clovisor, at the relay +charged from the responses' usage at the relay$",
+		"pypi":             "Clovisor, at the relay +held at the relay for a person .*after 2m0s, deny$",
+		"content/aws-keys": "refused +requests with a body.*; at the relay for api.example.com, llm.example.com, pypi.org$",
+		"gh":               "Clovisor, on request headers +host, dialed port, method and path",
+		"mcp/fs":           "not enforced",
+	} {
+		m := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(rule) + `  +(.*)$`).FindStringSubmatch(out)
+		if m == nil || !regexp.MustCompile(want).MatchString(m[1]) {
+			t.Errorf("%s: %v, want /%s/", rule, m, want)
+		}
+	}
+	for _, want := range []string{"Relay       for api.example.com, llm.example.com, pypi.org", "At the relay for some hosts"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q", want)
+		}
+	}
+}

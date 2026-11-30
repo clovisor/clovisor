@@ -1966,7 +1966,11 @@ func (rc *RunAPIClient) CallEnd(exitCode *int) error {
 // a run: an agent must not approve its own requests. With cgroup identity
 // that is known from the caller's cgroup, and a run's owner may decide on
 // its requests. With credential identity a run's processes are in no
-// cgroup and run as its owner, so only root decides.
+// cgroup and run as its owner, so only root decides. An Actor's run is
+// the node agent's user's, but no process of the Actor runs here: it is
+// in its sandbox, elsewhere, and reaches only the proxy or the relay. So
+// with Actor identity the node agent's own user decides too (milestone
+// 8.2): the operator, from inside Clovisor's pod.
 func (ac *apiConn) asks(req RunAPIRequest) RunAPIResponse {
 	q := ac.s.Asks
 	if q == nil {
@@ -1989,7 +1993,7 @@ func (ac *apiConn) asks(req RunAPIRequest) RunAPIResponse {
 	if req.AskID == "" {
 		return fail("ask_decide needs a request id (agentctl pending lists them)")
 	}
-	if uid != 0 && ac.s.cm == nil {
+	if uid != 0 && ac.s.cm == nil && !(ac.s.ActorIdentity() && uid == os.Geteuid()) {
 		return fail("with credential identity only root decides on held requests: a run's processes run as its owner, " +
 			"so a decision by the owner could be the agent's own. Use sudo agentctl")
 	}

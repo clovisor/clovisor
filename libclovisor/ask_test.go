@@ -275,3 +275,51 @@ func TestRunAPIAsks(t *testing.T) {
 	}
 	<-done
 }
+
+// With Actor identity, an Actor's run is the node agent's user's, and no
+// process of the Actor can reach the run API: that user decides on its
+// held requests (milestone 8.2), as an operator in Clovisor's pod would.
+func TestRunAPIAsksActor(t *testing.T) {
+	dir := t.TempDir()
+	api, err := NewRunAPIServer(filepath.Join(dir, "agent.sock"), nil, NewRunRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.Asks = NewAskQueue()
+	api.SetPolicy(actorSet(t, relayProfile, relayCeiling))
+	f, addr := startFakeControl(t)
+	d, err := DialSubstrate(SubstrateOptions{Addr: addr, Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.EnableActors(d, time.Hour)
+	go api.Serve()
+	defer api.Close()
+	a := ActorInfo{ActorRef: ActorRef{"team", "a1"}, UID: "u-a1", Template: "agent", State: "RUNNING"}
+	f.set(a)
+	runID, _, _, err := api.RunForActor(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan AskResult, 1)
+	go func() {
+		done <- api.Asks.Ask(context.Background(), PendingAsk{RunID: runID, UID: api.ownerOf(runID), Kind: "egress",
+			What: "POST llm.example/v1/messages", Host: "llm.example", Layer: "rly", Rule: "r"}, time.Minute, false)
+	}()
+	waitPending(t, api.Asks, 1)
+	rc, err := DialRunAPI(filepath.Join(dir, "agent.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	r, err := rc.Pending(false)
+	if err != nil || len(r.Asks) != 1 || r.Asks[0].RunID != runID {
+		t.Fatalf("pending: %+v %v", r, err)
+	}
+	if _, err := rc.DecideAsk(r.Asks[0].ID, true, false); err != nil {
+		t.Fatalf("the node agent's user deciding an Actor's request: %v", err)
+	}
+	if res := <-done; !res.Allowed || res.State != "approved" {
+		t.Errorf("not approved: %+v", res)
+	}
+}

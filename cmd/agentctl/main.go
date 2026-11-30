@@ -50,7 +50,7 @@ func printUsage(code int) {
 	fmt.Println("                                    Draft a profile from recorded runs")
 	fmt.Println("  agentctl explain [--transparent off|audit|enforce] [--uprobes] profile.yaml...")
 	fmt.Println("                                    Compile profiles and print the enforcement receipt")
-	fmt.Println("  agentctl explain --actor ATESPACE/TEMPLATE policy-dir|files...")
+	fmt.Println("  agentctl explain --actor ATESPACE/TEMPLATE [--relay-upstreams h,...] policy-dir|files...")
 	fmt.Println("                                    The receipt for an ActorTemplate's Actors, beside Substrate's gateway")
 	fmt.Println("  agentctl check --profile p.yaml [--transparent [--udp-allow ip:port,...] [--quic]] (--all | run-id...)")
 	fmt.Println("                                    Replay recorded runs against a profile; exit 1 on violations")
@@ -1186,11 +1186,12 @@ func explainProfiles(argv []string) error {
 	transparent := fs.String("transparent", "off", "the node's transparent mode: off, audit or enforce (Linux)")
 	uprobes := fs.Bool("uprobes", false, "the node agent runs with -uprobes (TLS plaintext for profiles that ask)")
 	actor := fs.String("actor", "", "ATESPACE/TEMPLATE: the receipt for an ActorTemplate's Actors, beside Agent Substrate's gateway")
+	relay := fs.String("relay-upstreams", "", "with --actor: the relay's upstreams, as the node agent's -relay-upstreams lists them")
 	if err := fs.Parse(argv); err != nil {
 		return err
 	}
 	if *actor != "" {
-		return explainActor(*actor, fs.Args())
+		return explainActor(*actor, *relay, fs.Args())
 	}
 	if fs.NArg() == 0 {
 		return fmt.Errorf("give one or more profile files; pass every profile active on a node to see node-wide TLS posture")
@@ -1217,7 +1218,7 @@ func explainProfiles(argv []string) error {
 // the ceiling and profile its Actors get from the policy in paths (files,
 // or a policy directory), and where each rule is enforced beside Agent
 // Substrate's egress gateway.
-func explainActor(ref string, paths []string) error {
+func explainActor(ref, relay string, paths []string) error {
 	atespace, template, ok := strings.Cut(ref, "/")
 	if !ok || atespace == "" || template == "" || strings.Contains(template, "/") {
 		return fmt.Errorf("--actor is ATESPACE/TEMPLATE, not %q", ref)
@@ -1275,6 +1276,16 @@ func explainActor(ref string, paths []string) error {
 	r, err := set.ResolveActor(atespace, template)
 	if err != nil {
 		return err
+	}
+	for _, u := range strings.Split(relay, ",") {
+		if u = strings.TrimSpace(u); u == "" {
+			continue
+		}
+		up, err := clovisor.ParseRelayUpstream(u)
+		if err != nil {
+			return err
+		}
+		r.Relayed = append(r.Relayed, up.Host)
 	}
 	return r.Write(os.Stdout)
 }

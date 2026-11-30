@@ -14,7 +14,8 @@ Actor's timeline, across restarts of its pod.
   operator guide §17, The relay.
 - `Dockerfile`: built by `make substrate-image`.
 - `policy/`: profiles and ceilings for Substrate's egress and sandbox
-  demos and for the coding agents as Actors, loaded from the
+  demos, for the coding agents as Actors, and for the relay demo (8.2:
+  `relay-demo`, for the `relay` ActorTemplate), loaded from the
   `clovisor-policy` ConfigMap.
 - `sandbox-audit.yaml` and `worker/`: the sandbox audit (7.5): a sink on
   every node, and the worker image that gives sandboxes its trace session.

@@ -1818,7 +1818,17 @@ It checks:
     tool's refusal reaches the model;
   - the timeline holds its model calls, marked `via the relay`, and no
     decision on the relay itself;
-  - a pod outside the gateway gets no answer from the relay.
+  - a pod outside the gateway gets no answer from the relay;
+  - through the relay, with the `relay-demo` profile (a `relay`
+    ActorTemplate on Claude Code's image, whose base URL is the relay):
+    an AWS key in a body is refused with the content rule's message; a
+    model the rule does not list is refused; a request the `ask-chat`
+    rule holds is approved, then another denied, with `agentctl` in
+    Clovisor's pod; calls are charged from their responses until the
+    300-token budget refuses one. The timeline's summary holds the
+    content refusal, the refused model and the spend, and the asks name
+    who decided. The receipt for the template places those rules at the
+    relay.
 
 `substrate-clean` also puts the sandbox pool back on Substrate's image,
 before the sink goes, and deletes the agents' ActorTemplates.
@@ -2081,6 +2091,22 @@ Code through the relay). What an agent sends to its base URL besides
 model calls, such as Claude Code's `HEAD /api/hello`, goes through the
 relay too, decided by the profile.
 
+Through the relay, the rules the table above refuses are enforced as on
+a node (milestone 8.2; §16 tests each on kind):
+- **content rules** read the body: a match is refused with the rule's
+  message, redacted, or recorded;
+- **model lists** read the model from the body;
+- **budgets** are charged from each response's usage, streamed or not,
+  and refuse once spent;
+- **asks** are held at the relay for a person. Substrate's gateway waits
+  as long as the relay holds a request (its 2 s limit is on the hook's
+  answer only). Decide from Clovisor's pod:
+  `kubectl -n clovisor-system exec deploy/clovisor -- agentctl pending`,
+  then `agentctl approve <id>` or `deny`. With Actor identity the pod's
+  own user decides: no process of an Actor runs there;
+- **audit profiles** record real would-denies, from what the body held,
+  not the `(needs the body)` beside the gateway.
+
 To set it up:
 - **Upstreams.** `-relay-upstreams` lists what the relay serves:
   `host` or `https://host[:port]` for TLS, `http://host[:port]` for
@@ -2110,9 +2136,12 @@ What it changes:
 - **Clovisor is in the data path** of what goes through the relay: with
   the pod down, those calls fail, not only their decisions. It fails
   closed, as beside the gateway.
-- **The receipt does not know the relay yet.** `agentctl explain --actor`
-  still lists body rules as refused beside the gateway; through the
-  relay they are decided as on a node (milestone 8.2).
+- **The receipt knows the relay** when told what it serves:
+  `agentctl explain --actor ATESPACE/TEMPLATE --relay-upstreams <as -relay-upstreams> policy/`
+  places each rule whose hosts are all relayed at `Clovisor, at the
+  relay`: its model read from the body, its usage charged from the
+  responses, its asks held, its content rules read. A rule on some
+  relayed hosts and some not keeps its place, noting the relayed ones.
 - **One replica.** The signing key is the process's own unless
   `-relay-key` names a file of 32 bytes or more, which replicas would
   share (milestone 8.4).

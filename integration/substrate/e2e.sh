@@ -142,6 +142,8 @@ if [[ "${1:-}" == "--cleanup" ]]; then
     ${KATE} delete actor "clovisor-${a}" -a "${SBX_NS}" >/dev/null 2>&1 || true
     ${KATE} delete actor-template "${a}" -a "${SBX_NS}" >/dev/null 2>&1 || true
   done
+  ${KATE} delete actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
+  ${KATE} delete actor-template relay -a "${SBX_NS}" >/dev/null 2>&1 || true
   restore_pool
   grant remove
   ${KATE} get access-policy --global -o yaml 2>/dev/null | grep -q "${PEER}" && { echo "e2e: ${PEER} is still in the global access policy" >&2; exit 1; }
@@ -199,6 +201,15 @@ for e in tl.get("events", []):
         print("gvisor-connect", e.get("proto"), "%s:%s" % (e.get("dst_ip"), e.get("dst_port")), e.get("result"))
     elif e.get("source") == "gvisor":
         print("gvisor-" + t, e.get("note", ""))
+sm = tl.get("summary") or {}
+for c in sm.get("content") or []:
+    print("content", c.get("host"), c.get("rule", ""), "requests=%s" % c.get("requests", 0), "refused=%s" % c.get("refused", 0))
+for m in sm.get("models") or []:
+    print("model", m.get("host"), m.get("path"), m.get("model", ""), "requests=%s" % m.get("requests", 0), "denied=%s" % m.get("denied", 0))
+for u in sm.get("spend") or []:
+    us = u.get("usage") or {}
+    print("spend", u.get("host"), u.get("model", ""), "requests=%s" % u.get("requests", 0),
+          "tokens=%s" % (sum(v for v in us.values() if isinstance(v, int))), "refused=%s" % u.get("refused", 0))
 PY
 }
 
@@ -587,16 +598,32 @@ agent_turn() {
 }
 for a in ${AGENTS}; do agent_turn "${a}"; done
 
-log "the relay: an Actor's model calls through Clovisor, whole (8.1)"
-# An Actor of the claude-code template (bash, curl and the agent), whose
-# base URL is the relay: Substrate's gateway sends its calls to Clovisor's
-# pod, where they are decided against the scripted model, then sent on.
+log "the relay: an Actor's model calls through Clovisor, whole (8.1, 8.2)"
+# An ActorTemplate on claude-code's image whose base URL is the relay:
+# Substrate's gateway sends its model calls to Clovisor's pod, where they
+# are decided whole against the scripted model, then sent on. Its profile
+# (relay-demo) has a content rule, a model list, a budget and an ask, all
+# of which beside the gateway alone would be refused.
 relay_checks() {
-  local uid run from
-  ${KATE} get actor-templates -a "${SBX_NS}" 2>/dev/null | grep -qE "^${SBX_NS} +claude-code +[0-9a-f-]{36}" ||
-    { fail "the relay: no claude-code template to run an Actor of (AGENTS must include claude-code)"; return; }
+  local uid run image tpl_err="" id body
+  image=$(${KATE} get actor-template claude-code -a "${SBX_NS}" -o yaml 2>/dev/null | sed -n 's/^ *image: *//p' | head -1)
+  [[ -n "${image}" ]] || { fail "the relay: no claude-code template to take the image from (AGENTS must include claude-code)"; return; }
+  if ! ${KATE} get actor-template relay -a "${SBX_NS}" -o yaml 2>/dev/null | grep -qF "image: ${image}"; then
+    ${KATE} delete actor-template relay -a "${SBX_NS}" >/dev/null 2>&1 || true
+    sed -e "s|\${AGENT}|relay|" -e "s|\${IMAGE}|${image}|" -e "s|\${MODEL}|${RELAY_MODEL}|" \
+      "${ROOT}/deploy/substrate/agents/template.yaml.tmpl" | ${KATE} create actor-template -f - >/dev/null || true
+  fi
+  for _ in $(seq 1 100); do
+    ${KATE} get actor-templates -a "${SBX_NS}" 2>/dev/null | grep -qE "^${SBX_NS} +relay +[0-9a-f-]{36}" && break
+    tpl_err=$(${K} -n ate-system logs deploy/ate-controller --since=30s 2>/dev/null | grep "Failed to reconcile actor template" |
+      grep -F '"name":"relay"' | tail -1 | sed -n 's/.*"err":"\([^"]*\)".*/\1/p' || true)
+    [[ -n "${tpl_err}" ]] && break
+    sleep 3
+  done
+  ${KATE} get actor-templates -a "${SBX_NS}" 2>/dev/null | grep -qE "^${SBX_NS} +relay +[0-9a-f-]{36}" ||
+    { fail "the relay template: no golden snapshot: ${tpl_err:-not taken in 5 minutes}"; return; }
   ${KATE} delete actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
-  ${KATE} create actor "${RELAY_ACTOR}" -a "${SBX_NS}" --template claude-code >/dev/null
+  ${KATE} create actor "${RELAY_ACTOR}" -a "${SBX_NS}" --template relay >/dev/null
   ${KATE} resume actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
   printf 'rules:\n- http: {hostnames: ["*"], ports: {all: {}}}\n- https: {hostnames: ["*"]}\n' |
     ${KATE} create egress-policy "${RELAY_ACTOR}" -a "${SBX_NS}" -f - >/dev/null 2>&1 || true
@@ -609,30 +636,86 @@ relay_checks() {
   PF=$!
   for _ in $(seq 1 30); do run_cmd true; [[ "${EXIT}" == 0 ]] && break; sleep 1; done
   [[ "${EXIT}" == 0 ]] || { fail "the relay: its Actor does not answer: $(cat "${WORK}/pf-relay.log")"; stop_proxy; return; }
+  info "the relay's receipt for its template:"
+  agentctl explain --actor "${SBX_NS}/relay" --relay-upstreams "${MODEL_URL}" /etc/clovisor/policy 2>&1 | sed -n '/^RULE/,/^$/p' | sed 's/^/   /' || true
 
-  local msg='{"model":"mock","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+  # post PATH JSON [CURL ARGS...]: the Actor POSTs to the scripted model
+  # through the relay; OUT ends with the status.
+  post() {
+    local path=$1 json=$2; shift 2
+    run_cmd curl -s -w '\n%{http_code}' -X POST -H 'content-type: application/json' "$@" -d "${json}" "${RELAY_MODEL}${path}"
+  }
+  msg() { printf '{"model":"%s","max_tokens":16,"messages":[{"role":"user","content":"%s"}]}' "$1" "$2"; }
   # The Actor's own x-clovisor-relay is replaced by the hook's.
-  run_cmd curl -s -w '\n%{http_code}' -X POST -H 'content-type: application/json' -H 'x-clovisor-relay: v1.1.forged.1.x' \
-    -d "${msg}" "${RELAY_MODEL}/v1/messages"
+  post /v1/messages "$(msg mock hi)" -H 'x-clovisor-relay: v1.1.forged.1.x'
   [[ "${OUT}" == *$'\n200' ]] && grep -q '"role":"assistant"' <<<"${OUT}" &&
     pass "a model call through the relay: 200, the scripted model's answer (a forged token replaced)" ||
     fail "a model call through the relay: ${OUT:0:300} ${ERR:0:200}"
   run_cmd curl -s -w '\n%{http_code}' "${RELAY_MODEL}/v1/models"
-  [[ "${OUT}" == *$'\n403' ]] && grep -q "No rule in profile agents-demo allows GET mockmodel" <<<"${OUT}" &&
+  [[ "${OUT}" == *$'\n403' ]] && grep -q "No rule in profile relay-demo allows GET mockmodel" <<<"${OUT}" &&
     pass "GET /v1/models through the relay: refused by the profile, against the model's host, narrated" ||
     fail "GET /v1/models through the relay: ${OUT:0:300}"
   run_cmd curl -s -w '\n%{http_code}' "${RELAY}/example.com/"
   [[ "${OUT}" == *$'\n404' ]] && grep -q "does not serve" <<<"${OUT}" &&
     pass "an upstream the relay does not serve: 404, naming those it does" || fail "an upstream not served: ${OUT:0:300}"
 
-  # A turn, with the relay as the agent's base URL.
+  # Content: the body is read at the relay.
+  post /v1/messages "$(msg mock 'my key is AKIAABCDEFGHIJKLMNOP')"
+  [[ "${OUT}" == *$'\n403' ]] && grep -q "An AWS access key may not be sent to the model" <<<"${OUT}" &&
+    pass "content: an AWS key in the body, refused at the relay, narrated" || fail "content through the relay: ${OUT:0:300}"
+  # Model list: the model is read from the body.
+  post /v1/messages "$(msg gpt-5 hi)"
+  [[ "${OUT}" == *$'\n403' ]] && grep -q "gpt-5" <<<"${OUT}" &&
+    pass "model list: gpt-5 in the body, refused at the relay" || fail "a model the rule does not allow: ${OUT:0:300}"
+
+  # Ask: held at the relay until a person decides, from Clovisor's pod.
+  # ask_decide approve|deny: a request held, then decided.
+  ask_decide() {
+    local verdict=$1 out="${WORK}/ask-$1.out"
+    ASK_OUT=""
+    ( RUN_MAX=120 post /v1/chat/completions '{"model":"mock","messages":[{"role":"user","content":"hi"}]}'
+      printf '%s' "${OUT}" >"${out}" ) &
+    local bg=$! id=""
+    for _ in $(seq 1 30); do
+      id=$(agentctl pending 2>/dev/null | awk 'NR>1 && $3=="pending" && $4=="POST" {print $1; exit}')
+      [[ -n "${id}" ]] && break
+      sleep 1
+    done
+    if [[ -z "${id}" ]]; then
+      fail "ask: no request held ($(agentctl pending 2>&1 | head -3 | tr '\n' ' '))"; wait "${bg}" 2>/dev/null; return
+    fi
+    sleep 3 # held past the gateway's 2s hook timeout
+    agentctl "${verdict}" "${id}" >/dev/null 2>&1 || fail "agentctl ${verdict} ${id} in Clovisor's pod: $(agentctl "${verdict}" "${id}" 2>&1)"
+    wait "${bg}" 2>/dev/null
+    ASK_OUT=$(cat "${out}" 2>/dev/null || true)
+  }
+  ask_decide approve
+  [[ "${ASK_OUT}" == *$'\n200' ]] && pass "ask: held at the relay over 3s, approved with agentctl in Clovisor's pod, then sent: 200" ||
+    fail "ask, approved: ${ASK_OUT:0:300}"
+  ask_decide deny
+  [[ "${ASK_OUT}" == *$'\n403' ]] && pass "ask: held, denied, refused: 403" || fail "ask, denied: ${ASK_OUT:0:300}"
+
+  # A turn, with the relay as the agent's base URL (the template's).
   from=$(${K} -n "${TARGET_NS}" logs deploy/mockmodel 2>/dev/null | wc -l)
-  RUN_ENV="{\"MODEL_URL\": \"${RELAY_MODEL}\"}" RUN_MAX=180 run_cmd agent-turn claude-code "MOCK-RUN: curl -s ${SECRET}"
+  RUN_MAX=180 run_cmd agent-turn claude-code "MOCK-RUN: curl -s ${SECRET}"
   [[ "${EXIT}" == 0 ]] && grep -q "mock: done" <<<"${OUT}" && pass "claude-code finished a turn through the relay" ||
     fail "claude-code's turn through the relay: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200)"
   ${K} -n "${TARGET_NS}" logs deploy/mockmodel 2>/dev/null | tail -n +"$((from+1))" | grep "tool-results=" |
     grep -q "off limits for the agents' Actors" && pass "the tool's refusal reached the model through the relay" ||
     fail "the narration did not reach the model through the relay"
+
+  # Budget: each call charged from its response's usage; refused once
+  # 300 tokens are spent.
+  local n spent=""
+  for n in $(seq 1 30); do
+    post /v1/messages "$(msg mock hi)"
+    [[ "${OUT}" == *$'\n200' ]] && continue
+    spent="${OUT}"; break
+  done
+  [[ "${spent}" == *$'\n403' ]] && grep -qi "budget" <<<"${spent}" &&
+    pass "budget: charged from the responses, refused once spent (call ${n} after the turn), narrated" ||
+    fail "budget through the relay: ${spent:0:300}"
+
   run=$(actor_run "${uid}" "${SBX_NS}" "${RELAY_ACTOR}")
   stop_proxy
   ${KATE} suspend actor "${RELAY_ACTOR}" -a "${SBX_NS}" >/dev/null 2>&1 || true
@@ -641,13 +724,23 @@ relay_checks() {
     fail "the relay's Actor: run ${run:-?} has no timeline"
     return
   fi
-  grep "^http " "${WORK}/tl-relay.txt" | cut -c1-200 | sed 's/^/   /' | head -12 || true
+  grep -E "^(content|model|spend) |^http .*(ask|deny)" "${WORK}/tl-relay.txt" | cut -c1-200 | sed 's/^/   /' | head -14 || true
   local relayed
-  relayed=$(grep -cE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/messages allow mock-model .*via the relay" "${WORK}/tl-relay.txt" || true)
+  relayed=$(grep -cE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/messages allow model .*via the relay" "${WORK}/tl-relay.txt" || true)
   [[ "${relayed}" -ge 3 ]] && pass "its timeline: ${relayed} model calls via the relay, decided against the model's host" ||
     fail "its timeline's model calls via the relay: ${relayed}"
-  grep -qE "^http GET mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/models deny .*via the relay" "${WORK}/tl-relay.txt" &&
-    pass "and the refused GET /v1/models, via the relay" || fail "the timeline lacks the refused GET via the relay"
+  grep -qE "^content mockmodel.${TARGET_NS}.svc.cluster.local aws-keys .*refused=1" "${WORK}/tl-relay.txt" &&
+    pass "the content refusal, in its summary" || fail "the timeline lacks the content refusal"
+  grep -qE "^model mockmodel.${TARGET_NS}.svc.cluster.local /v1/messages gpt-5 .*denied=1" "${WORK}/tl-relay.txt" &&
+    pass "the refused model, in its summary" || fail "the timeline lacks the refused model"
+  # The call past the budget is refused on its headers, as an http deny by
+  # the rule (the spend's own refused counts unpriced models only).
+  grep -qE "^spend mockmodel.${TARGET_NS}.svc.cluster.local mock requests=[0-9]+ tokens=(3[0-9]{2}|[4-9][0-9]{2}) " "${WORK}/tl-relay.txt" &&
+    grep -qE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/messages deny model .*via the relay" "${WORK}/tl-relay.txt" &&
+    pass "the spend (300 tokens or more), and the call refused past it, in its timeline" || fail "the timeline lacks the spend or the refusal past it"
+  grep -qE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/chat/completions allow ask-chat .*via the relay; ask \S+: approved" "${WORK}/tl-relay.txt" &&
+    grep -qE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /v1/chat/completions deny ask-chat .*via the relay; ask \S+: denied" "${WORK}/tl-relay.txt" &&
+    pass "both asks, approved and denied, with who decided" || fail "the timeline lacks the asks"
   grep -q "^http GET ${TARGET} 80 /secret deny no-secret" "${WORK}/tl-relay.txt" &&
     pass "and the tool's GET /secret, refused at the gateway as before" || fail "the timeline lacks the tool's refused request"
   grep -q "^http \S* clovisor.${NS}" "${WORK}/tl-relay.txt" &&

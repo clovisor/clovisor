@@ -137,6 +137,7 @@ place:
 | Spike: a header from Clovisor's hook cannot steer Substrate's gateway, which fixes the dial before the hook runs, but it reaches the upstream the Actor dialed, replacing one the Actor forged. Phase 8 planned around a relay in the Clovisor pod: the agents' base URLs name it, the hook signs the Actor's run into each request, and Clovisor's `ext_proc` sees bodies, responses and MCP messages there. | [Phase 8 plan](#phase-8-plan-2026-11-30) |
 | 8.0 spikes: through the gateway to a relay in the cluster, the hook's run header arrives (replacing a forged one, though other `x-clovisor-*` headers pass), bodies arrive whole (8 MB), streams are not buffered, requests are held for 130 s, and only the gateway can reach the relay. A relay with its own certificate fails the gateway's check. All four agents ran a turn with the relay as their base URL. | [8.0 spike results](#80-spike-results-2026-11-30) |
 | 8.1 the relay: an Envoy in Clovisor's pod, named by an Actor's base URL. The gateway's hook verifies the Actor, strips its `x-clovisor-*` headers and signs its run into the request (HMAC over run, method, authority, path; 30 s); the relay's ext_proc takes the run from that alone and decides the request against the upstream the path names, as explicit mode on a node, then routes it there. Recorded once, `via the relay`. Found: a cached NotFound refused an Actor created again under a deleted one's name; no longer cached. | [8.1 status](#81-status-2026-11-30) |
+| 8.2 body rules for Actors, through the relay: content rules, model lists, budgets and held asks enforced as on a node, and real would-denies under audit. Asks on Actors' requests decided by the node agent's user from Clovisor's pod. The ActorTemplate receipt places relayed rules at the relay (`--relay-upstreams`). A `relay-demo` profile and template in the kind e2e. | [8.2 status](#82-status-2026-11-30) |
 
 ---
 
@@ -6054,6 +6055,64 @@ Still to do:
 - 8.4: replicas, with the key shared;
 - egress from Clovisor's pod, which the relay now makes, is not
   restricted by `clovisor.yaml`.
+
+#### 8.2 status (2026-11-30)
+
+Implemented:
+- **Body rules for Actors, through the relay.** No new decision code:
+  the relay's ext_proc is explicit mode's, so content rules, model lists,
+  budgets (from responses, streamed or not) and held asks apply as on a
+  node, and an audit profile records what the body matched, not
+  `(needs the body)`.
+- **Asks decided from Clovisor's pod.** With credential identity only
+  root decides a held request, since a run's processes run as its owner.
+  An Actor's run is the node agent's user's, but no process of the Actor
+  runs there, so with Actor identity that user decides too: the operator,
+  with `kubectl exec … agentctl approve`. The pod runs as uid 65532.
+- **The receipt knows the relay.** `agentctl explain --actor
+  ATESPACE/TEMPLATE --relay-upstreams …` places each rule whose hosts are
+  all relayed at `Clovisor, at the relay`, saying what is read there (the
+  model, the responses' usage, content) or held (asks, with timeout and
+  outcome). A rule naming relayed and other hosts keeps its place beside
+  the gateway, noting the relayed ones.
+- **`relay-demo`** (`deploy/substrate/policy`): a profile with a content
+  rule, a model list, a 300-token budget and an ask, for a `relay`
+  ActorTemplate on Claude Code's image whose base URL is the relay.
+
+Tests:
+- `TestRelayBodies`, from an Actor through the hook and the relay's
+  ext_proc: an AWS key in a body refused with the rule's message; a
+  model the rule does not list refused; two calls charged 15 tokens
+  each from their responses, and the third refused past 20; an ask held,
+  approved over the run API, and sent; under an audit profile, a key
+  recorded as a would-deny by the content rule, with no `(needs the
+  body)`. With the relay refusing bodies as the hook does, it fails.
+- `TestRunAPIAsksActor`: the node agent's user approves an Actor's held
+  request; without the change, refused as with credential identity.
+- `TestActorReceiptRelay`: a model list, a budget, an ask placed at the
+  relay; a content rule on relayed and other hosts kept, noting them.
+- `make substrate-e2e` on kind (arm64, Claude Code only, for disk), 64
+  of 64 (the first run, 63: the spend check below). Through the relay, the content refusal narrated; gpt-5 refused; an
+  ask held over 3 s, approved with `agentctl` in Clovisor's pod, and
+  sent, another denied; Claude Code's turn; calls charged until the
+  budget refused the 18th after the turn. In the timeline: the content
+  and model refusals in the summary, the spend (300 tokens), the asks
+  with who decided and how long they waited. The receipt for the
+  template, from the pod, places each of those rules at the relay.
+
+Found on the way:
+- **A spent budget's refusal is not in the spend summary.** The
+  summary's `refused` counts calls refused for want of a price; one
+  refused past its budget is refused on its headers, recorded as an
+  http deny by the rule. Both are in the timeline. The e2e first looked
+  in the wrong place.
+- **Disk, again.** One e2e left 1.9 GB free; the build cache and old
+  images reclaimed it.
+
+Still to do:
+- 8.3: remote MCP through the relay, and its receipt placements;
+- 8.4: replicas;
+- the spend summary could count budget refusals with the spend.
 
 ---
 

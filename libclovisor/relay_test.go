@@ -323,3 +323,192 @@ func TestRelayBootstrap(t *testing.T) {
 		t.Error("an empty config rendered")
 	}
 }
+
+// What the relay is for (milestone 8.2): the rules beside the gateway
+// refuses for want of the body, a response or a person, enforced as on a
+// node, for an enforcing profile and an audit one.
+const relayBodyProfile = `kind: AgentProfile
+metadata: { name: rbody }
+spec:
+  mode: enforce
+  egress:
+    default: deny
+    rules:
+      - name: model
+        to: { fqdn: ["llm.example"], ports: [443] }
+        http: { methods: [POST], paths: ["/v1/messages"] }
+        model: { allow: ["small-*"] }
+        budget: { tokens: 20 }
+        action: allow
+      - name: hold
+        to: { fqdn: ["llm.example"], ports: [443] }
+        http: { methods: [POST], paths: ["/v1/ask"] }
+        ask: { timeout: 30s }
+        action: ask
+  content:
+    - { name: keys, regex: "AKIA[0-9A-Z]{16}", action: deny, to: { fqdn: ["llm.example"] }, message: "No keys to the model." }
+`
+
+const relayBodyCeilings = `kind: ProfileCeiling
+metadata: { name: rbody }
+spec:
+  appliesTo: { atespace: team }
+  default: rbody
+`
+
+const relayAuditProfile = `kind: AgentProfile
+metadata: { name: raud }
+spec:
+  mode: audit
+  egress:
+    default: deny
+    rules:
+      - name: model
+        to: { fqdn: ["llm.example"], ports: [443] }
+        http: { methods: [POST], paths: ["/v1/messages"] }
+        model: { allow: ["small-*"] }
+        action: allow
+  content:
+    - { name: keys, regex: "AKIA[0-9A-Z]{16}", action: deny, to: { fqdn: ["llm.example"] } }
+`
+
+const relayAuditCeiling = `kind: ProfileCeiling
+metadata: { name: raud }
+spec:
+  appliesTo: { atespace: aud }
+  default: raud
+`
+
+func TestRelayBodies(t *testing.T) {
+	dir := t.TempDir()
+	reg := NewRunRegistry()
+	events := make(chan AuditEvent, 512)
+	api, err := NewRunAPIServer(filepath.Join(dir, "agent.sock"), nil, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.Events = events
+	api.Asks = NewAskQueue()
+	api.SetPolicy(actorSet(t, relayBodyProfile, relayBodyCeilings, relayAuditProfile, relayAuditCeiling))
+	go api.Serve()
+	defer api.Close()
+	f, addr := startFakeControl(t)
+	d, err := DialSubstrate(SubstrateOptions{Addr: addr, Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.EnableActors(d, time.Hour)
+	const relayHost = "clovisor.clovisor-system.svc.cluster.local"
+	relay, err := NewRelay(relayHost, 80, []string{"llm.example"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := NewExtProcServer(api, "", events)
+	hook.Gateway, hook.Directory, hook.Relay = &SubstrateGateway{}, d, relay
+	rx := NewExtProcServer(api, "", events)
+	rx.Relayed, rx.Asks = relay, api.Asks
+	store, _ := OpenCounterStore("")
+	rx.Budgets = NewBudgetLedger(api, store)
+	f.set(ActorInfo{ActorRef: ActorRef{"team", "a1"}, UID: "u-a1", Template: "agent", State: "RUNNING"})
+	f.set(ActorInfo{ActorRef: ActorRef{"aud", "a2"}, UID: "u-a2", Template: "agent", State: "RUNNING"})
+
+	type exchange struct {
+		code int
+		msg  string
+	}
+	// call sends a request from an Actor through the gateway's hook and
+	// the relay, and answers it with usage if it goes upstream.
+	call := func(atespace, name, path, body string) exchange {
+		t.Helper()
+		gw := map[string]interface{}{"source.address": "envoy://internal_client_address/", "destination.address": "envoy://mitm_listener/",
+			SubstrateActorAttr: spiffeActor(atespace, name), SubstrateDialedAttr: "10.96.0.10:80"}
+		req, hh := reqWith(gw, "POST", relayHost, "/llm.example"+path, map[string]string{"content-type": "application/json"})
+		hh.EndOfStream = body == ""
+		resp, _ := hook.onHeaders(context.Background(), req, hh)
+		if code, msg := status(resp); code != 0 {
+			t.Fatalf("the hook refused %s: %d %s", path, code, msg)
+		}
+		h := map[string]string{"content-type": "application/json"}
+		for _, s := range resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
+			h[s.GetHeader().GetKey()] = string(s.GetHeader().GetRawValue())
+		}
+		req, hh = reqWith(map[string]interface{}{"source.address": "10.244.0.24:4000"}, "POST", relayHost, "/llm.example"+path, h)
+		hh.EndOfStream = body == ""
+		resp, st := rx.onHeaders(context.Background(), req, hh)
+		defer st.done(rx)
+		if code, msg := status(resp); code != 0 || body == "" {
+			return exchange{code, msg}
+		}
+		if st == nil || st.body == nil {
+			t.Fatalf("%s: the relay did not hold the body", path)
+		}
+		_, r := rx.onBody(st, []byte(body), true)
+		if code, msg := status(r); code != 0 {
+			return exchange{code, msg}
+		}
+		if b := st.budgetStream(); b != nil {
+			rx.onBudgetResponseHeaders(b, respHeadersStatus("200", "application/json"))
+			rx.onBudgetResponseBody(b, []byte(`{"model":"small-1","usage":{"input_tokens":10,"output_tokens":5}}`), true)
+		}
+		return exchange{}
+	}
+	msg := func(model, text string) string {
+		return `{"model":"` + model + `","messages":[{"role":"user","content":"` + text + `"}]}`
+	}
+
+	// Content: the body is read, and a key in it refused, narrated.
+	if r := call("team", "a1", "/v1/messages", msg("small-1", "AKIAABCDEFGHIJKLMNOP")); r.code != 403 || !strings.Contains(r.msg, "No keys to the model.") {
+		t.Errorf("a key in the body: %+v", r)
+	}
+	// Model list: from the body.
+	if r := call("team", "a1", "/v1/messages", msg("big-1", "hi")); r.code != 403 || !strings.Contains(r.msg, "big-1") {
+		t.Errorf("a model the rule does not allow: %+v", r)
+	}
+	// Budget: charged from each response's usage (15 tokens), refused
+	// once 20 are spent.
+	for i := 1; i <= 2; i++ {
+		if r := call("team", "a1", "/v1/messages", msg("small-1", "hi")); r.code != 0 {
+			t.Fatalf("call %d within the budget: %+v", i, r)
+		}
+	}
+	if r := call("team", "a1", "/v1/messages", msg("small-1", "hi")); r.code != 403 || !strings.Contains(strings.ToLower(r.msg), "budget") {
+		t.Errorf("past the budget: %+v", r)
+	}
+	// Ask: held for a person, who approves it from the run API.
+	done := make(chan exchange, 1)
+	go func() { done <- call("team", "a1", "/v1/ask", "") }()
+	p := waitPending(t, api.Asks, 1)
+	rc, err := DialRunAPI(filepath.Join(dir, "agent.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	if _, err := rc.DecideAsk(p[0].ID, true, false); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if r := <-done; r.code != 0 {
+		t.Errorf("an approved ask: %+v", r)
+	}
+	// Each recorded via the relay, in the Actor's run.
+	contentEvents(events)
+
+	// Audit: nothing refused; the content rule's would-deny is a real
+	// match, not "(needs the body)" as beside the gateway.
+	if r := call("aud", "a2", "/v1/messages", msg("small-1", "AKIAABCDEFGHIJKLMNOP")); r.code != 0 {
+		t.Errorf("audit, a key in the body: %+v", r)
+	}
+	var hit *ContentHitData
+	for _, c := range contentEvents(events) {
+		for i := range c.Hits {
+			if c.Hits[i].Rule == "keys" {
+				hit = &c.Hits[i]
+			}
+			if c.Hits[i].Rule == gatewayBodyRule {
+				t.Errorf("a would-deny for want of the body, through the relay: %+v", c)
+			}
+		}
+	}
+	if hit == nil || hit.Enforced || hit.Action != "deny" {
+		t.Errorf("audit content hit: %+v", hit)
+	}
+}
