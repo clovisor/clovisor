@@ -610,8 +610,12 @@ An egress rule's `model` list limits which models its requests may name.
 ```
 
 - **What is read.** The JSON body's top-level `model` field, as the
-  Anthropic and OpenAI APIs take it, and a `model` query parameter if the
-  request has one. Entries are globs (`*`) and match without regard to case.
+  Anthropic and OpenAI APIs take it; a `model` query parameter if the
+  request has one; and the model a path names as the Gemini API and
+  Vertex AI do, `…/models/<model>:<method>` (`/v1beta/models/gemini-3-pro:generateContent`).
+  A model in the query string or the path is checked on the request's
+  headers; its body then need not name one. Entries are globs (`*`) and
+  match without regard to case.
 - **What is refused.** A request that names a model not on the list,
   with a narrated 403 that names the list (or the rule's `message`).
   Refused too, because nothing says which model they would reach:
@@ -623,8 +627,8 @@ An egress rule's `model` list limits which models its requests may name.
   and calls none, so it passes on the rule alone.
 - **Uploads and other APIs.** File uploads and batch submissions carry no
   top-level `model`, so they would be refused. So would APIs that put the
-  model in the path (Gemini, Bedrock). Give their paths a rule of their own
-  above the model rule, as `uploads` does here.
+  model in the path some other way (Bedrock). Give their paths a rule of
+  their own above the model rule, as `uploads` does here.
 - **Termination.** A model rule's hosts are terminated, as for `http` rules.
   Its body is held and checked like a content rule's (§10), and
   `no_terminate` or a `cidr` destination on a model rule is a compile error.
@@ -674,6 +678,11 @@ input.
   - OpenAI-shaped: `prompt_tokens` and `completion_tokens`, or the
     responses API's `input_tokens` and `output_tokens`, with cached tokens
     apart.
+  - Gemini: `usageMetadata`'s `promptTokenCount` (with
+    `toolUsePromptTokenCount`, less `cachedContentTokenCount`, counted as
+    cache reads), and `candidatesTokenCount` with `thoughtsTokenCount` as
+    output. Streamed as server-sent events (`alt=sse`) or as one JSON
+    array. The model is the response's `modelVersion`, or the path's.
 
   A token budget counts every token, cache tokens included. A cost
   budget counts them at the node's prices, by the model the response
@@ -1822,10 +1831,9 @@ It checks:
   - an AWS key in its prompt: its model call is refused by the content
     rule, and the rule's message is in the agent's own output;
   - a model the rule does not list (`gpt-5`): refused, the narration in
-    its output (not Gemini CLI, whose API names the model in its path,
-    which a model list does not read);
-  - Claude Code and Codex: calls from the Actor spend the 300-token
-    budget, charged from the responses; the agent's next turn is refused
+    its output (Gemini CLI's from its path);
+  - Claude Code, Codex and Gemini CLI: calls from the Actor spend the
+    300-token budget, charged from the responses; the agent's next turn is refused
     with the budget's narration. OpenCode: every model call is held by
     the `ask-chat` rule, and approved from Clovisor's pod while its turns
     run;
@@ -2169,7 +2177,7 @@ What it changes:
 - **The receipt knows the relay** when told what it serves:
   `agentctl explain --actor ATESPACE/TEMPLATE --relay-upstreams <as -relay-upstreams> policy/`
   places each rule whose hosts are all relayed at `Clovisor, at the
-  relay`: its model read from the body, its usage charged from the
+  relay`: its model read from the request, its usage charged from the
   responses, its asks held, its content rules read. A rule on some
   relayed hosts and some not keeps its place, noting the relayed ones.
 - **Replicas share the signing key**, `-relay-key`, from a Secret (see

@@ -142,6 +142,7 @@ place:
 | 8.3 remote MCP for Actors, through the relay: tool policy, `tools/list` filtering and pinning, and sampling control, as for remote MCP on a node. The receipt places relayed MCP servers at the relay. The scripted model serves MCP under a host of its own in the kind e2e. | [8.3 status](#83-status-2026-11-30) |
 | 8.4 replicas: a StatefulSet; each Actor owned by one replica (rendezvous hashing over the ready replicas the headless Service lists); a replica that gets another's Actor, from the gateway, the relay or a sandbox sink, forwards the stream or events to the owner over mTLS. Moved runs end once two checks agree. Hashing in Substrate's gateway, as planned, is not possible. | [8.4 status](#84-status-2026-11-30) |
 | 8.5 tests and docs: the kind e2e runs all four coding agents through the relay, each in its own ActorTemplate, with its own MCP client: a content rule, a model list, budgets, held asks and MCP tool filtering, each refusal narrated in the agent's own output and recorded in its run. Relay forwarding between replicas exercised end to end. | [8.5 status](#85-status-2026-11-30) |
+| Gemini through the relay: a model list reads the model in a Gemini-style path (`…/models/<model>:<method>`, Gemini API and Vertex AI); budgets read `usageMetadata` and `modelVersion`, streamed as events or as one JSON array. | [8.5 status](#85-status-2026-11-30) |
 
 ---
 
@@ -6262,27 +6263,43 @@ Implemented:
   the model; its own MCP client to the scripted server through the
   relay, offered no `delete_repo` (withheld from `tools/list`), its call
   of `search` answered; an AWS key in its prompt, refused; `gpt-5`,
-  refused (not Gemini CLI); Claude Code and Codex past their 300-token
+  refused; Claude Code, Codex and Gemini CLI past their 300-token
   budgets, refused; OpenCode's every call held for a person and
   approved. Each refusal's narration is checked in the agent's own
   output, and each decision in its run's timeline. The curl checks of
   8.1 to 8.3 run in Claude Code's relay Actor.
 - **`relay-demo`** has a rule per agent API: the model list and budget
-  on Anthropic's and OpenAI Responses' paths, Gemini's allowed by path,
-  Chat Completions asked with the model list. GET and DELETE on `/mcp`
+  on Anthropic's, OpenAI Responses' and Gemini's paths, Chat
+  Completions asked with the model list. GET and DELETE on `/mcp`
   are allowed: MCP clients open a stream and end their session with
   them, and the server answers `405`.
 - **`deploy/substrate/agents/turn.sh`**: `AGENT_MODEL` and `MCP_URL`
   per turn; each agent's MCP configuration. Claude Code runs with
   `ENABLE_TOOL_SEARCH=false`: otherwise its MCP tools sit behind its
   tool search, not in the request's tools.
+- **Gemini's model and usage** (`libclovisor/extproc_model.go`,
+  `extproc_budget.go`), added after the first run: a model list reads
+  the model a path names as the Gemini API and Vertex AI do,
+  `…/models/<model>:<method>`, checked at headers like a `model` query
+  parameter, so a body naming none passes. Budgets read
+  `usageMetadata` (prompt and tool-use prompt tokens less cached ones as
+  input, cached as cache reads, candidates and thoughts as output) and
+  `modelVersion`, and a stream sent as one JSON array (Gemini's without
+  `alt=sse`). Before, Gemini's calls were refused by any model list
+  (their bodies name no model) and charged an estimate. Tests:
+  `TestPathModel`; Gemini's path in `TestExtProcModel`, its usage in
+  `TestResponseUsage`, its array stream in `TestExtProcBudget`; each
+  fails with its reader turned off.
 - **The scripted model**: `MOCK-MCP: <tool>` calls the agent's MCP tool
   of that name, under each agent's prefix; Codex's MCP tools come as
   Responses `namespace` tools and are called with a `namespace` field.
 
 Result: `make substrate-e2e` on kind (arm64, two replicas, all four
 agents), 143 of 144; then, the one failure fixed, OpenCode alone
-through the relay, 88 of 88.
+through the relay, 88 of 88; then, with Gemini's model and usage read,
+Gemini CLI alone through the relay, 90 of 90: `gpt-5` in its path
+refused, its budget spent at call 17 (15 tokens each, from
+`usageMetadata`) and its next turn refused, narrated.
 The failure was the demo's: a rule's `message` narrates each of its
 refusals, and `ask-chat`'s spoke only of asking, so OpenCode's refused
 model was narrated as an ask. The message now says both. Forwarded to
@@ -6295,13 +6312,11 @@ Seen on the way:
   after "Failed to authenticate. API Error: 403"; Codex and Gemini CLI
   print the JSON body; OpenCode prints "Forbidden: <message>". Codex
   retries a `403` five times, so its refusals count five.
-- **Gemini's model list and budget are not enforced.** Its API names
-  the model in the path, and its `usageMetadata` is not read.
 - **OpenCode also asks `models.opencode.ai` and npm** at each start;
   `relay-demo` refuses both, and it carries on.
 
 Still to do (from 8.4, and):
-- a model list read from Gemini's path, and Gemini's usage for budgets;
+- Bedrock's model, in its path in another shape, is not read;
 - the weekly substrate CI has not yet run on Phase 8.
 
 ---

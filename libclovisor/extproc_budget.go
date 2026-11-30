@@ -79,7 +79,9 @@ type budgetStream struct {
 	runCg  uint64
 
 	reqModel string
-	reqBytes int
+	// pathModel is the model the path named (Gemini's API), if any.
+	pathModel string
+	reqBytes  int
 	// mayInject: the request could be an OpenAI chat or text completion,
 	// so its Content-Length was removed at headers and its body may grow.
 	mayInject bool
@@ -121,6 +123,12 @@ type rawUsage struct {
 	InputDetails *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
+	// Gemini's usageMetadata (milestone 8.5).
+	PromptTokenCount        *int64 `json:"promptTokenCount"`
+	CandidatesTokenCount    *int64 `json:"candidatesTokenCount"`
+	CachedContentTokenCount *int64 `json:"cachedContentTokenCount"`
+	ThoughtsTokenCount      *int64 `json:"thoughtsTokenCount"`
+	ToolUsePromptTokenCount *int64 `json:"toolUsePromptTokenCount"`
 }
 
 func val(p *int64) int64 {
@@ -132,6 +140,12 @@ func val(p *int64) int64 {
 
 func (r *rawUsage) usage() policy.Usage {
 	switch {
+	case r.PromptTokenCount != nil || r.CandidatesTokenCount != nil:
+		// Gemini: cached tokens are part of the prompt's; thinking tokens
+		// are billed as output.
+		in := val(r.PromptTokenCount) + val(r.ToolUsePromptTokenCount)
+		cached := min(val(r.CachedContentTokenCount), in)
+		return policy.Usage{Input: in - cached, Output: val(r.CandidatesTokenCount) + val(r.ThoughtsTokenCount), CacheRead: cached}
 	case r.PromptTokens != nil || r.CompletionTokens != nil:
 		// OpenAI chat: cached tokens are part of the prompt's.
 		var cached int64
@@ -155,6 +169,9 @@ func (r *rawUsage) usage() policy.Usage {
 type modelUsage struct {
 	Model string    `json:"model"`
 	Usage *rawUsage `json:"usage"`
+	// Gemini's.
+	ModelVersion  string    `json:"modelVersion"`
+	UsageMetadata *rawUsage `json:"usageMetadata"`
 }
 
 // responseUsage reads the usage and model in one response object: a
@@ -171,6 +188,9 @@ func responseUsage(obj []byte) (u policy.Usage, model string, ok, usageOnly bool
 		return u, "", false, false
 	}
 	model = v.Model
+	if model == "" {
+		model = v.ModelVersion
+	}
 	for _, mu := range []*modelUsage{&v.modelUsage, v.Message, v.Response} {
 		if mu == nil {
 			continue
@@ -178,8 +198,14 @@ func responseUsage(obj []byte) (u policy.Usage, model string, ok, usageOnly bool
 		if model == "" {
 			model = mu.Model
 		}
+		if model == "" {
+			model = mu.ModelVersion
+		}
 		if mu.Usage != nil && !ok {
 			u, ok = mu.Usage.usage(), true
+		}
+		if mu.UsageMetadata != nil && !ok {
+			u, ok = mu.UsageMetadata.usage(), true
 		}
 	}
 	if ok && v.Usage != nil && v.Choices != nil && len(v.Choices) == 0 {
@@ -196,6 +222,17 @@ func maxUsage(a, b policy.Usage) policy.Usage {
 // observe takes one response object's usage. Streamed events report
 // cumulative counts, so the largest of each is kept.
 func (b *budgetStream) observe(obj []byte) (usageOnly bool) {
+	if t := bytes.TrimSpace(obj); len(t) > 0 && t[0] == '[' {
+		// A stream sent as one JSON array (Gemini's, without alt=sse):
+		// each element an event.
+		var evs []json.RawMessage
+		if json.Unmarshal(t, &evs) == nil {
+			for _, ev := range evs {
+				b.observe(ev)
+			}
+		}
+		return false
+	}
 	u, model, ok, only := responseUsage(obj)
 	if b.respModel == "" && model != "" {
 		b.respModel = model

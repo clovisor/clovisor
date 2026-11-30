@@ -110,6 +110,27 @@ func TestBodyModel(t *testing.T) {
 	}
 }
 
+func TestPathModel(t *testing.T) {
+	for p, want := range map[string]string{
+		"/v1beta/models/gemini-3-pro:generateContent":                                    "true|gemini-3-pro|",
+		"/v1beta/models/gemini-3-pro:streamGenerateContent":                              "true|gemini-3-pro|",
+		"/v1/projects/p/locations/us/publishers/google/models/gemini-3-flash:rawPredict": "true|gemini-3-flash|",
+		"/v1beta/models/gemini%2D3:countTokens":                                          "true|gemini-3|",
+		"/v1beta/models/:generateContent":                                                "true||its path names an empty model",
+		"/v1beta/models/%zz:generateContent":                                             "true||its path's model cannot be decoded",
+		"/v1beta/models/gemini-3-pro":                                                    "false||",
+		"/v1beta/models":                                                                 "false||",
+		"/v1/models/a:b/c":                                                               "false||",
+		"/v1/messages":                                                                   "false||",
+		"/v1beta/tunedModels/x:generateContent":                                          "false||",
+	} {
+		m, named, why := pathModel(p)
+		if got := strings.Join([]string{map[bool]string{true: "true", false: "false"}[named], m, why}, "|"); got != want {
+			t.Errorf("%q: %q, want %q", p, got, want)
+		}
+	}
+}
+
 func TestExtProcModel(t *testing.T) {
 	xp, events, c := modelFixture(t, modelXP)
 	send := func(path string, extra map[string]string, chunks ...[]byte) (int, string, []byte) {
@@ -162,6 +183,15 @@ func TestExtProcModel(t *testing.T) {
 	if code, msg, _ := send("/v1/realtime?model=gpt-5", nil, []byte(`{"model":"gpt-4o"}`)); code != 403 {
 		t.Fatalf("body contradicts query: %d %s", code, msg)
 	}
+	// Gemini's path names the model (8.5): checked at headers, and its
+	// body, naming none, need not.
+	if code, msg, _ := send("/v1beta/models/gemini-3-pro:generateContent", nil, []byte(`{"contents":[]}`)); code != 403 ||
+		!strings.Contains(msg, `model "gemini-3-pro" is not allowed`) {
+		t.Fatalf("path model: %d %s", code, msg)
+	}
+	if code, msg, _ := send("/v1beta/models/gpt-5:streamGenerateContent?alt=sse", nil, []byte(`{"contents":[]}`)); code != 0 {
+		t.Fatalf("path names it: %d %s", code, msg)
+	}
 	// gzip is decoded to read the model; other encodings are refused.
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
@@ -194,7 +224,8 @@ func TestExtProcModel(t *testing.T) {
 	want := []string{
 		"body:claude-sonnet-5-5-20261001:allow:", "body:claude-opus-5-5:deny:", "body::deny:no model named",
 		`body::deny:its body has more than one "model" field`, "query string:gpt-4o:deny:",
-		"query string:gpt-5:allow:", "query string:gpt-5:allow:", "body:gpt-4o:deny:", "body:claude-opus-5-5:deny:",
+		"query string:gpt-5:allow:", "query string:gpt-5:allow:", "body:gpt-4o:deny:", "path:gemini-3-pro:deny:", "path:gpt-5:allow:",
+		"body:claude-opus-5-5:deny:",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("events:\n got %v\nwant %v", got, want)

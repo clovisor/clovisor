@@ -282,7 +282,7 @@ func relayNote(cp *CompiledProfile, pl Placement, cr *compiledRule) string {
 		notes = append(notes, "held at the relay for a person")
 	}
 	if cr.models != nil {
-		notes = append(notes, "its model read from the body at the relay")
+		notes = append(notes, "its model read from the request at the relay")
 	}
 	if cr.budget != nil {
 		notes = append(notes, "charged from the responses' usage at the relay")

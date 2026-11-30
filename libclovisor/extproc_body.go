@@ -176,11 +176,11 @@ type heldBody struct {
 	eff     *policy.Effective
 	content bool // content rules cover this host
 	models  []policy.ModelCheck
-	// queryModel: the query string named an admitted model.
-	queryModel bool
-	encoding   string // gzip or deflate, decoded to check; "" plain
-	buf        []byte
-	max        int
+	// urlModel: the query string or the path named an admitted model.
+	urlModel bool
+	encoding string // gzip or deflate, decoded to check; "" plain
+	buf      []byte
+	max      int
 }
 
 // bodyModes is the processing mode for a request whose body is checked
@@ -354,7 +354,7 @@ func (s *ExtProcServer) finishBody(st *streamState) *extprocv3.ProcessingRespons
 		// One with no model field is let through if the query string
 		// named an admitted model; anything unreadable is refused.
 		m, why := bodyModel(plain)
-		if !(m == policy.ModelMissing && why == "" && b.queryModel) {
+		if !(m == policy.ModelMissing && why == "" && b.urlModel) {
 			if r := s.checkModel(b.d, b.models, "body", m, why, b.runID, b.leaf, b.runCg); r != nil {
 				return r
 			}
@@ -391,7 +391,7 @@ func (s *ExtProcServer) finishBody(st *streamState) *extprocv3.ProcessingRespons
 		}
 	}
 	if bs := st.budget; bs != nil {
-		bs.reqModel = ""
+		bs.reqModel = bs.pathModel
 		if m, _ := bodyModel(plain); m != policy.ModelMissing {
 			bs.reqModel = m
 		}

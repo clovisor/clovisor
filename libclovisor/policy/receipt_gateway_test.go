@@ -209,7 +209,7 @@ func TestActorReceiptRelay(t *testing.T) {
 	out := b.String()
 	t.Log("\n" + out)
 	for rule, want := range map[string]string{
-		"model":              "Clovisor, at the relay +its model read from the body at the relay; host, method and path$",
+		"model":              "Clovisor, at the relay +its model read from the request at the relay; host, method and path$",
 		"spend":              "Clovisor, at the relay +charged from the responses' usage at the relay$",
 		"pypi":               "Clovisor, at the relay +held at the relay for a person .*after 2m0s, deny$",
 		"content/aws-keys":   "refused +requests with a body.*; at the relay for api.example.com, llm.example.com, pypi.org, mcp.example.com$",

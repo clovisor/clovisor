@@ -15,8 +15,8 @@ import (
 // Model allow-lists (milestone 5.3). An egress rule with model: { allow }
 // lets a request through only if it names one of the listed models: the
 // top-level "model" field of its JSON body, as Anthropic- and
-// OpenAI-shaped APIs take it, and a "model" query parameter if there is
-// one. A request with a body that names none is refused, since nothing
+// OpenAI-shaped APIs take it, a "model" query parameter if there is one,
+// and the model a Gemini-style path names (.../models/<model>:<method>). A request with a body that names none is refused, since nothing
 // says which model it would reach. A request with no body (GET) names no
 // model and calls none, so it passes on the rule alone.
 
@@ -84,9 +84,9 @@ func (m *compiledModels) permits(model string) bool {
 // modelNotes are the receipt notes for a rule with a model list.
 func modelNotes(r EgressRule) []string {
 	notes := []string{"models allowed: " + strings.Join(r.Model.Allow, ", "),
-		`read from the JSON body's top-level "model" field and a "model" query parameter; ` +
-			"a body naming none, or naming it twice, is refused",
-		"APIs that name the model in the path (Gemini, Bedrock) or a nested field (batches) are refused: give their paths a rule of their own above this one",
+		`read from the JSON body's top-level "model" field, a "model" query parameter, and a path's .../models/<model>:<method> (Gemini); ` +
+			"a body naming none, or naming it twice, is refused, unless the query or the path named one",
+		"APIs that name the model elsewhere in the path (Bedrock) or a nested field (batches) are refused: give their paths a rule of their own above this one",
 		"requests with no body pass on the rule alone"}
 	for _, a := range r.Model.Allow {
 		if a == "*" {

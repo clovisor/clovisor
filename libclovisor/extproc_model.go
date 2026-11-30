@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"strings"
 	"time"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -20,8 +21,8 @@ import (
 
 // Model allow-lists (milestone 5.3). A request a model rule decides is
 // let through only if it names a model the rule's list admits: the
-// top-level "model" field of a JSON body, and a "model" query parameter
-// if it has one. The body is held as for content rules (extproc_body.go)
+// top-level "model" field of a JSON body, a "model" query parameter if it
+// has one, and the model a Gemini-style path names (milestone 8.5). The body is held as for content rules (extproc_body.go)
 // and checked once complete.
 
 // ModelData is the model one request named and the decision on it, for
@@ -111,6 +112,30 @@ func queryModel(rawQuery string) (model string, named bool, why string) {
 		return policy.ModelMissing, true, `its "model" parameter is empty`
 	}
 	return vs[0], true, ""
+}
+
+// pathModel reads the model a path names as the Gemini API and Vertex AI
+// do: .../models/<model>:<method>, the model percent-decoded. named
+// reports whether the path has that shape, why whether its model could
+// not be read.
+func pathModel(path string) (model string, named bool, why string) {
+	i := strings.LastIndex(path, "/models/")
+	if i < 0 {
+		return "", false, ""
+	}
+	rest := path[i+len("/models/"):]
+	j := strings.IndexByte(rest, ':')
+	if j < 0 || strings.Contains(rest, "/") {
+		return "", false, ""
+	}
+	m, err := url.PathUnescape(rest[:j])
+	switch {
+	case err != nil:
+		return policy.ModelMissing, true, "its path's model cannot be decoded"
+	case m == "":
+		return policy.ModelMissing, true, "its path names an empty model"
+	}
+	return m, true, ""
 }
 
 // checkModel decides a request on the model it named, records it, and

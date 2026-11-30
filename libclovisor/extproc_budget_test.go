@@ -122,12 +122,14 @@ func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func TestResponseUsage(t *testing.T) {
 	for in, want := range map[string]string{
-		`{"model":"claude-sonnet-5-5","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":7}}`:          "claude-sonnet-5-5 {10 5 100 7} true false",
-		`{"type":"message_start","message":{"model":"claude-x","usage":{"input_tokens":20,"output_tokens":1}}}`:                                              "claude-x {20 1 0 0} true false",
-		`{"type":"message_delta","usage":{"output_tokens":42}}`:                                                                                              " {0 42 0 0} true false",
-		`{"model":"gpt-5","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":20}}}`:                     "gpt-5 {30 9 20 0} true true",
-		`{"model":"gpt-5","choices":[{"delta":{}}],"usage":null}`:                                                                                            "gpt-5 {0 0 0 0} false false",
-		`{"type":"response.completed","response":{"model":"gpt-5","usage":{"input_tokens":8,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`: "gpt-5 {6 3 2 0} true false",
+		`{"model":"claude-sonnet-5-5","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":7}}`:                                                          "claude-sonnet-5-5 {10 5 100 7} true false",
+		`{"type":"message_start","message":{"model":"claude-x","usage":{"input_tokens":20,"output_tokens":1}}}`:                                                                                              "claude-x {20 1 0 0} true false",
+		`{"type":"message_delta","usage":{"output_tokens":42}}`:                                                                                                                                              " {0 42 0 0} true false",
+		`{"model":"gpt-5","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":20}}}`:                                                                     "gpt-5 {30 9 20 0} true true",
+		`{"model":"gpt-5","choices":[{"delta":{}}],"usage":null}`:                                                                                                                                            "gpt-5 {0 0 0 0} false false",
+		`{"type":"response.completed","response":{"model":"gpt-5","usage":{"input_tokens":8,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`:                                                 "gpt-5 {6 3 2 0} true false",
+		`{"candidates":[],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"cachedContentTokenCount":30,"thoughtsTokenCount":5,"toolUsePromptTokenCount":4},"modelVersion":"gemini-3-pro"}`: "gemini-3-pro {74 25 30 0} true false",
+		`{"candidates":[{"content":{}}],"modelVersion":"gemini-3-pro"}`:                                                                                                                                      "gemini-3-pro {0 0 0 0} false false",
 		`not json`: " {0 0 0 0} false false",
 	} {
 		u, m, ok, only := responseUsage([]byte(in))
@@ -229,6 +231,12 @@ func TestExtProcBudget(t *testing.T) {
 		t.Fatalf("client's usage chunk removed: %q", ex.received)
 	}
 
+	// Gemini (8.5), streamed as one JSON array: the counts are cumulative,
+	// the largest kept; the model from the path.
+	budgetCall(t, xp, c, "/v1beta/models/gpt-5:streamGenerateContent", `{"contents":[]}`, "200", "application/json", true,
+		`[{"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}},`,
+		`{"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}}]`)
+
 	// No usage: an estimate, a token per four bytes each way, flagged.
 	budgetCall(t, xp, c, "/v1/other", `{"model":"gpt-5","x":"12345678"}`, "200", "application/json", true, `{"ok":true}`)
 	// An error with no usage is not charged.
@@ -250,14 +258,14 @@ func TestExtProcBudget(t *testing.T) {
 	}
 	wantEvs := []string{
 		"claude-sonnet-5-5-20261001:1150:false:false:true:", "claude-sonnet-5-5:230:false:false:true:", "gpt-5:45:false:false:true:",
-		"gpt-5:2:false:false:true:", "gpt-5:11:true:false:true:", "gpt-5:0:false:false:false:", "claude-sonnet-5-5:71:false:true:true:",
+		"gpt-5:2:false:false:true:", "gpt-5:14:false:false:true:", "gpt-5:11:true:false:true:", "gpt-5:0:false:false:false:", "claude-sonnet-5-5:71:false:true:true:",
 		"mystery-1:0:false:false:false:no price for model",
 	}
 	if strings.Join(got, ",") != strings.Join(wantEvs, ",") {
 		t.Errorf("usage events\n got %v\nwant %v", got, wantEvs)
 	}
 	sp := spend()
-	if sp.Estimated != 1 || sp.Requests != 6 || len(evs[0].Budgets) != 1 || evs[0].Budgets[0].Tokens != 1150 {
+	if sp.Estimated != 1 || sp.Requests != 7 || len(evs[0].Budgets) != 1 || evs[0].Budgets[0].Tokens != 1150 {
 		t.Errorf("spend: %+v; first event budgets %+v", sp, evs[0].Budgets)
 	}
 

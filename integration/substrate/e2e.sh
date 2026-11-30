@@ -851,29 +851,27 @@ relay_agent() {
     pass "${agent}: an AWS key in its prompt, refused at the relay, the narration in its output" ||
     fail "${agent}: content: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200)"
 
-  # The model list: the agent asks for gpt-5. Gemini's API names the model
-  # in the path, which the model list does not read.
-  if [[ "${agent}" != gemini-cli ]]; then
-    # ask-chat's own message narrates its refusals; the others', Clovisor's.
-    out='gpt-5.\{0,2\} is not allowed by rule'
-    [[ "${agent}" == opencode ]] && out="may name only the mock model"
-    RUN_ENV='{"AGENT_MODEL": "gpt-5"}' RUN_MAX=180 run_cmd agent-turn "${agent}" "hi"
-    [[ "${EXIT}" != 0 ]] && grep -q "${out}" <<<"${OUT}${ERR}" &&
-      pass "${agent}: a model not on the list, refused at the relay, the narration in its output" ||
-      fail "${agent}: model list: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200)"
-  fi
+  # The model list: the agent asks for gpt-5 (Gemini's API names it in
+  # the path).
+  # ask-chat's own message narrates its refusals; the others', Clovisor's.
+  out='gpt-5.\{0,2\} is not allowed by rule'
+  [[ "${agent}" == opencode ]] && out="may name only the mock model"
+  RUN_ENV='{"AGENT_MODEL": "gpt-5"}' RUN_MAX=180 run_cmd agent-turn "${agent}" "hi"
+  [[ "${EXIT}" != 0 ]] && grep -q "${out}" <<<"${OUT}${ERR}" &&
+    pass "${agent}: a model not on the list, refused at the relay, the narration in its output" ||
+    fail "${agent}: model list: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200)"
   [[ -n "${approver}" ]] && { kill "${approver}" 2>/dev/null; wait "${approver}" 2>/dev/null || true; }
 
   [[ "${agent}" == claude-code ]] && relay_curl
 
   # The budget: spent by calls from the Actor, then the agent's next call
-  # refused, narrated. Claude Code's and Codex's APIs report usage a budget
-  # reads; OpenCode's calls are asked, Gemini's not charged.
+  # refused, narrated. OpenCode's calls are asked instead.
   case "${agent}" in
     claude-code) spend /v1/messages "$(msg mock hi)" ;;
     codex) spend /v1/responses '{"model":"mock","input":"hi"}' ;;
+    gemini-cli) spend /v1beta/models/mock:generateContent '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}' ;;
   esac
-  if [[ "${agent}" == claude-code || "${agent}" == codex ]]; then
+  if [[ "${agent}" != opencode ]]; then
     [[ "${SPENT}" == *$'\n403' ]] && grep -qi "budget" <<<"${SPENT}" &&
       pass "${agent}: its budget charged from the responses, spent at call ${N} from the Actor: 403" || fail "${agent}: budget: ${SPENT:0:300}"
     RUN_MAX=180 run_cmd agent-turn "${agent}" "hi"
@@ -894,14 +892,12 @@ relay_agent() {
     fail "${agent}'s timeline: model calls via the relay allowed by ${rule}: ${n}"
   grep -qE "^content mockmodel.${TARGET_NS}.svc.cluster.local aws-keys .*refused=[1-9]" "${tl}" &&
     pass "${agent}: the content refusal, in its summary" || fail "${agent}: the timeline lacks the content refusal"
-  if [[ "${agent}" != gemini-cli ]]; then
-    grep -qE "^model mockmodel.${TARGET_NS}.svc.cluster.local \S+ gpt-5 .*denied=[1-9]" "${tl}" &&
-      pass "${agent}: the refused model, in its summary" || fail "${agent}: the timeline lacks the refused model"
-  fi
+  grep -qE "^model mockmodel.${TARGET_NS}.svc.cluster.local \S+ gpt-5 .*denied=[1-9]" "${tl}" &&
+    pass "${agent}: the refused model, in its summary" || fail "${agent}: the timeline lacks the refused model"
   grep -qE "^mcp mcp.${TARGET_NS}.svc.cluster.local tools/call search allow" "${tl}" &&
     pass "${agent}: its MCP client's call, decided at the relay" || fail "${agent}: the timeline lacks the MCP call: $(grep '^mcp ' "${tl}" | head -3 | tr '\n' ';')"
   case "${agent}" in
-    claude-code|codex)
+    claude-code|codex|gemini-cli)
       # The call past the budget is refused on its headers, as an http deny
       # by the rule (the spend's own refused counts unpriced models only).
       grep -qE "^spend mockmodel.${TARGET_NS}.svc.cluster.local mock requests=[0-9]+ tokens=(3[0-9]{2}|[4-9][0-9]{2}) " "${tl}" &&

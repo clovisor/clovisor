@@ -524,7 +524,7 @@ func (s *ExtProcServer) onHeaders(ctx context.Context, req *extprocv3.Processing
 	}
 	st := &streamState{mcp: o.mcp, release: release}
 	if hasBody {
-		st.body = &heldBody{d: d, runID: o.runID, runCg: o.runCg, leaf: o.leaf, eff: o.eff, content: o.content, models: o.models, queryModel: o.queryModel, encoding: enc, max: maxBody}
+		st.body = &heldBody{d: d, runID: o.runID, runCg: o.runCg, leaf: o.leaf, eff: o.eff, content: o.content, models: o.models, urlModel: o.urlModel, encoding: enc, max: maxBody}
 	}
 	if len(o.budgets) > 0 && o.mcp == nil {
 		// Budgets (milestone 5.4): follow the response to read its usage.
@@ -532,6 +532,9 @@ func (s *ExtProcServer) onHeaders(ctx context.Context, req *extprocv3.Processing
 		// request that may need include_usage set loses its length.
 		st.budget = &budgetStream{owners: o.budgets, d: d, runID: o.runID, leaf: o.leaf, runCg: o.runCg,
 			mayInject: mayInjectUsage(d.Path), max: maxBody}
+		if m, named, _ := pathModel(d.Path); named && m != policy.ModelMissing {
+			st.budget.pathModel, st.budget.reqModel = m, m
+		}
 		remove := []string{"accept-encoding"}
 		if st.budget.mayInject {
 			remove = append(remove, "content-length")
@@ -561,9 +564,9 @@ type headerOutcome struct {
 	// models are the model lists the request must satisfy: hold its body
 	// to read the model it names (milestone 5.3).
 	models []policy.ModelCheck
-	// queryModel: the query string named an admitted model, so a body
-	// need not name one too.
-	queryModel bool
+	// urlModel: the query string or the path named an admitted model, so
+	// a body need not name one too.
+	urlModel bool
 	// budgets are the budgets the request is charged to (milestone 5.4).
 	budgets []budgetOwner
 	d       HTTPData
@@ -959,7 +962,14 @@ func (s *ExtProcServer) decideHeaders(ctx context.Context, req *extprocv3.Proces
 			if r := s.checkModel(d, models, "query string", m, why, runID, cg, runCg); r != nil {
 				return r, headerOutcome{}
 			}
-			out.queryModel = true
+			out.urlModel = true
+		}
+		// Gemini's API names the model in the path (milestone 8.5).
+		if m, named, why := pathModel(path); named {
+			if r := s.checkModel(d, models, "path", m, why, runID, cg, runCg); r != nil {
+				return r, headerOutcome{}
+			}
+			out.urlModel = true
 		}
 		out.models = models
 	}
