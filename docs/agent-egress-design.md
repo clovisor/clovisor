@@ -135,6 +135,7 @@ place:
 | Change | Where |
 |---|---|
 | Spike: a header from Clovisor's hook cannot steer Substrate's gateway, which fixes the dial before the hook runs, but it reaches the upstream the Actor dialed, replacing one the Actor forged. Phase 8 planned around a relay in the Clovisor pod: the agents' base URLs name it, the hook signs the Actor's run into each request, and Clovisor's `ext_proc` sees bodies, responses and MCP messages there. | [Phase 8 plan](#phase-8-plan-2026-11-30) |
+| 8.0 spikes: through the gateway to a relay in the cluster, the hook's run header arrives (replacing a forged one, though other `x-clovisor-*` headers pass), bodies arrive whole (8 MB), streams are not buffered, requests are held for 130 s, and only the gateway can reach the relay. A relay with its own certificate fails the gateway's check. All four agents ran a turn with the relay as their base URL. | [8.0 spike results](#80-spike-results-2026-11-30) |
 
 ---
 
@@ -5843,7 +5844,7 @@ Substrate than it has.
    from the hook's signed header in place of a proxy credential. Its
    route configs already strip every `x-clovisor-*` header before an
    origin sees it ([2.7](#27-status-portability-and-tests-2026-11-21)).
-3. **From the config, not yet measured:**
+3. **From the config, then measured in 8.0** ([results](#80-spike-results-2026-11-30)):
    - **Asks can be held.** The hook's 2s `message_timeout` bounds the
      hook's own answer; the cleartext route's timeout is `0s`, so the
      gateway waits for the relay as long as the relay holds a request.
@@ -5914,6 +5915,40 @@ request, asks stay refused for Actors and 8.2 ships without them.
   without the relay, and keep Substrate's view of the model's host.
 - **Kept from Phase 7:** more syscalls in the sandbox audit, the
   micro-VM sandbox audit, and the x86 BPF LSM run, outside Phase 8.
+
+#### 8.0 spike results (2026-11-30)
+
+Spikes in `spikes/phase8/`, on kind (arm64) with Substrate at 7319f1af,
+with details in its README. A stand-in relay in `clovisor-system`, on
+plain HTTP, port 80, logged what reached it. Clovisor ran a throwaway
+hook change that set `x-clovisor-run` on each request it allowed. Each
+request came from an Actor, through the gateway's cleartext chain.
+
+| Question | Result |
+|---|---|
+| The run header | On every request, the Actor's run. One the Actor sent was replaced. Another `x-clovisor-*` header the Actor sent reached the relay: the hook replaces only what it sets. |
+| Who calls the relay | Always the gateway pod. A pod in another namespace got no answer: the NetworkPolicy admitting only the gateway is enforced (kindnet). |
+| Bodies | A 100 kB body arrived intact (same SHA-256), an 8 MB one in 25 ms. The gateway sets no body limit on this chain; the relay's caps (5.0) will be the limit. |
+| Streams | Server-sent events, 1 s apart, reached the Actor 1–2 ms after the relay sent each one. The scripted model's stream came back through the relay. |
+| Held requests | Answered after 10, 70 and 130 s, each with 200. The hook's 2 s timeout bounds its own answer only, so asks can be held at the relay. |
+| TLS at the relay | A self-signed relay on 443 got the Actor a 503: the gateway's terminated leg checks the public roots (`CERTIFICATE_VERIFY_FAILED`). The relay stays plain HTTP. |
+| The agents | Claude Code, Codex, Gemini CLI and OpenCode each finished a turn with the relay as their model base URL, with a path prefix naming the scripted model. Every model call (2 or 3 each, 3 to 50 kB) arrived with the run header, on each agent's own API path. Claude Code also sent `HEAD /api/hello` to it. |
+
+Not covered: Clovisor's `ext_proc` behind an Envoy at the relay, a signed
+header, a real MCP server, and replicas.
+
+Findings that change the plan:
+- **The hook must remove every `x-clovisor-*` header the Actor sends,**
+  not only replace the one it sets. The relay trusts no unsigned
+  `x-clovisor-*` header either way. In 8.1.
+- **What the agents send to their base URL besides model calls goes
+  through the relay too,** such as Claude Code's `HEAD /api/hello`. The
+  relay forwards it, decided by the profile like any other request to
+  the upstream.
+- **Point 3 holds:** asks can be held, streams pass, and the relay is
+  plain HTTP. 8.2 keeps held asks.
+- **The base URLs work as planned,** with a path prefix naming the
+  upstream, for all four agents.
 
 ---
 

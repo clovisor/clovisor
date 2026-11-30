@@ -1,0 +1,25 @@
+diff --git a/libclovisor/extproc.go b/libclovisor/extproc.go
+index 6a8b32c..6c89c9f 100644
+--- a/libclovisor/extproc.go
++++ b/libclovisor/extproc.go
+@@ -415,6 +415,20 @@ const gatewayBodyRule = "(needs the body)"
+ // if any, is for a request whose body or MCP traffic ext_proc inspects.
+ func (s *ExtProcServer) onHeaders(ctx context.Context, req *extprocv3.ProcessingRequest, h *extprocv3.HttpHeaders) (*extprocv3.ProcessingResponse, *streamState) {
+ 	resp, o := s.decideHeaders(ctx, req, h)
++	if os.Getenv("CLOVISOR_SPIKE_HEADER") != "" && s.Gateway != nil && resp.GetImmediateResponse() == nil && resp.GetRequestHeaders() != nil {
++		// SPIKE (8.0, not for commit): does a header the hook sets reach the upstream?
++		if resp.GetRequestHeaders().Response == nil {
++			resp.GetRequestHeaders().Response = &extprocv3.CommonResponse{}
++		}
++		cr := resp.GetRequestHeaders().Response
++		if cr.HeaderMutation == nil {
++			cr.HeaderMutation = &extprocv3.HeaderMutation{}
++		}
++		cr.HeaderMutation.SetHeaders = append(cr.HeaderMutation.SetHeaders, &corev3.HeaderValueOption{
++			Header:       &corev3.HeaderValue{Key: "x-clovisor-run", RawValue: []byte(o.runID)},
++			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
++		})
++	}
+ 	hasBody := !h.GetEndOfStream()
+ 	if !hasBody {
+ 		// A request with no body calls no model: nothing to charge.
