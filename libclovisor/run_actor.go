@@ -212,3 +212,41 @@ func (s *RunAPIServer) actorRefuse(op string) string {
 	}
 	return fmt.Sprintf("runs here are Agent Substrate Actors, which the proxy knows by their certificates: op %s does not apply", op)
 }
+
+// EndMovedActors ends the runs of Actors another replica now owns
+// (milestone 8.4), once owner has said so on two calls in a row, so that
+// a moment's disagreement about the replicas ends nothing. strikes holds
+// the first sightings between calls. The Actor's next request starts a
+// run on its owner.
+func (s *RunAPIServer) EndMovedActors(owner func(ActorRef) string, self string, strikes map[string]bool) {
+	s.mu.Lock()
+	live := make(map[string]ActorInfo, len(s.actors.info))
+	for id, a := range s.actors.info {
+		live[id] = a
+	}
+	s.mu.Unlock()
+	for id := range strikes {
+		if _, ok := live[id]; !ok {
+			delete(strikes, id)
+		}
+	}
+	for id, a := range live {
+		o := owner(a.ActorRef)
+		switch {
+		case o == "" || o == self:
+			delete(strikes, id)
+		case strikes[id]:
+			delete(strikes, id)
+			s.endActorRun(id, "the Actor moved to replica "+o)
+		default:
+			strikes[id] = true
+		}
+	}
+}
+
+// ActorRunCount is the number of live Actor runs.
+func (s *RunAPIServer) ActorRunCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.actors.info)
+}

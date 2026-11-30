@@ -52,4 +52,17 @@ type NodeStatus struct {
 	// Sandbox is the sandbox audit's sinks and events (milestone 7.6),
 	// with -sandbox-listen.
 	Sandbox *SandboxStatus `json:"sandbox,omitempty"`
+	// Replica, with replicas (milestone 8.4): this one's name, the ones it
+	// sees, and what it forwarded to their owners.
+	Replica *ReplicaStatus `json:"replica,omitempty"`
+}
+
+// ReplicaStatus is one replica's view (milestone 8.4).
+type ReplicaStatus struct {
+	Self             string   `json:"self"`
+	Replicas         []string `json:"replicas"`
+	Owned            int      `json:"owned"`             // live Actor runs held here
+	Forwarded        uint64   `json:"forwarded"`         // gateway streams sent to their owners
+	RelayForwarded   uint64   `json:"relay_forwarded"`   // relay streams sent to their owners
+	SandboxForwarded uint64   `json:"sandbox_forwarded"` // sandbox events sent to their owners
 }

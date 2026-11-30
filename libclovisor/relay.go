@@ -181,24 +181,28 @@ func (r *Relay) isRelay(host string, port uint16) bool {
 	return r != nil && policy.NormalizeHost(host) == r.Host && port == r.Port
 }
 
-// The token: v1.<run cgroup id, hex>.<run id>.<unix seconds>.<signature>,
+// The token: v1.<run cgroup id, hex>.<run id>.<unix seconds>.<owner>.<signature>,
 // the signature an HMAC-SHA256 over those and the request's method,
 // authority and path, so it is good for the one request it was made for.
-func (r *Relay) mac(runCg uint64, runID string, ts int64, method, authority, path string) string {
+// The owner is the replica holding the run (milestone 8.4), "-" with one.
+func (r *Relay) mac(runCg uint64, runID string, ts int64, owner, method, authority, path string) string {
 	m := hmac.New(sha256.New, r.key)
-	fmt.Fprintf(m, "clovisor-relay v1\n%x\n%s\n%d\n%s\n%s\n%s", runCg, runID, ts, method, strings.ToLower(authority), path)
+	fmt.Fprintf(m, "clovisor-relay v1\n%x\n%s\n%d\n%s\n%s\n%s\n%s", runCg, runID, ts, owner, method, strings.ToLower(authority), path)
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
-func (r *Relay) sign(runCg uint64, runID, method, authority, path string) string {
+func (r *Relay) sign(runCg uint64, runID, owner, method, authority, path string) string {
+	if owner == "" {
+		owner = "-"
+	}
 	ts := r.now().Unix()
-	return fmt.Sprintf("v1.%x.%s.%d.%s", runCg, runID, ts, r.mac(runCg, runID, ts, method, authority, path))
+	return fmt.Sprintf("v1.%x.%s.%d.%s.%s", runCg, runID, ts, owner, r.mac(runCg, runID, ts, owner, method, authority, path))
 }
 
 // verify returns the run a token names, if it was made for this request.
 func (r *Relay) verify(token, method, authority, path string) (runCg uint64, runID string, err error) {
 	parts := strings.Split(token, ".")
-	if len(parts) != 5 || parts[0] != "v1" {
+	if len(parts) != 6 || parts[0] != "v1" {
 		return 0, "", errors.New("no relay token")
 	}
 	runCg, err1 := strconv.ParseUint(parts[1], 16, 64)
@@ -206,8 +210,8 @@ func (r *Relay) verify(token, method, authority, path string) (runCg uint64, run
 	if err1 != nil || err2 != nil || parts[2] == "" {
 		return 0, "", errors.New("a malformed relay token")
 	}
-	want := r.mac(runCg, parts[2], ts, method, authority, path)
-	if !hmac.Equal([]byte(want), []byte(parts[4])) {
+	want := r.mac(runCg, parts[2], ts, parts[4], method, authority, path)
+	if !hmac.Equal([]byte(want), []byte(parts[5])) {
 		return 0, "", errors.New("a relay token not signed for this request")
 	}
 	age := r.now().Sub(time.Unix(ts, 0))
@@ -243,7 +247,7 @@ func (s *ExtProcServer) relayPass(hm *corev3.HeaderMap, runCg uint64, runID, met
 		}
 	}
 	set := []*corev3.HeaderValueOption{{
-		Header:       &corev3.HeaderValue{Key: RelayHeader, RawValue: []byte(s.Relay.sign(runCg, runID, method, authority, path))},
+		Header:       &corev3.HeaderValue{Key: RelayHeader, RawValue: []byte(s.Relay.sign(runCg, runID, s.peerSelf(), method, authority, path))},
 		AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 	}}
 	return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -471,4 +475,12 @@ func startRelay(opts *NodeAgentOptions, api *RunAPIServer, gw *ExtProcServer, ev
 	fmt.Printf("relay: http://%s:%d/<host>/<path> for %s; Envoy on %s (bootstrap %s); signing key %s\n",
 		r.Host, r.Port, strings.Join(r.UpstreamList(), ", "), ro.Listen, filepath.Join(dir, "envoy.json"), key)
 	return rx, nil
+}
+
+// peerSelf is this replica's name, or "" with one.
+func (s *ExtProcServer) peerSelf() string {
+	if s.Peers == nil {
+		return ""
+	}
+	return s.Peers.Self()
 }

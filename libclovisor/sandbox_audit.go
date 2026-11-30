@@ -174,6 +174,10 @@ type SandboxReceiver struct {
 	Unattributed atomic.Uint64 // events for an Actor Substrate does not have
 	Dropped      atomic.Uint64 // events the recorder had no room for
 	Accepted     atomic.Uint64 // events recorded
+	// Peers, with replicas (milestone 8.4): events of an Actor another
+	// replica owns are sent to it; Forwarded counts them.
+	Peers     *Peers
+	Forwarded atomic.Uint64
 
 	mu    sync.Mutex
 	sinks map[string]SinkReport // by node
@@ -251,7 +255,11 @@ func (r *SandboxReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.sinks[node] = SinkReport{Node: node, Seen: time.Now().UTC(), SinkStats: *b.Sink}
 		r.mu.Unlock()
 	}
-	accepted, unattributed := r.Record(req.Context(), b.Events)
+	evs := b.Events
+	if r.Peers != nil && req.Header.Get(peerForwardedKey) == "" {
+		evs = r.forwardOthers(req.Context(), b.Node, evs)
+	}
+	accepted, unattributed := r.Record(req.Context(), evs)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]int{"accepted": accepted, "unattributed": unattributed})
 }
@@ -521,4 +529,40 @@ func SinkClientTLS(certFile, keyFile, caFile, serverName string) (*http.Client, 
 		},
 	}
 	return &http.Client{Transport: &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true}}, nil
+}
+
+// forwardOthers sends the events of Actors other replicas own to them
+// (milestone 8.4), and returns the rest. Events whose owner cannot be
+// told, or reached, are kept: recorded here, in a run of their own, rather
+// than lost.
+func (r *SandboxReceiver) forwardOthers(ctx context.Context, node string, evs []SandboxEvent) []SandboxEvent {
+	if r.dir == nil || len(evs) == 0 {
+		return evs
+	}
+	owners := map[string]string{}
+	byOwner := map[string][]SandboxEvent{}
+	var keep []SandboxEvent
+	for _, e := range evs {
+		o, ok := owners[e.ActorUID]
+		if !ok {
+			if a, err := r.dir.ActorByUID(ctx, e.ActorUID); err == nil {
+				o = r.Peers.Owner(a.ActorRef.String())
+			}
+			owners[e.ActorUID] = o
+		}
+		if o == "" || o == r.Peers.Self() {
+			keep = append(keep, e)
+		} else {
+			byOwner[o] = append(byOwner[o], e)
+		}
+	}
+	for o, oe := range byOwner {
+		if err := r.Peers.postSandbox(ctx, o, sandboxBatch{Node: node, Events: oe}); err != nil {
+			log.Printf("sandbox audit: forwarding %d events to replica %s: %v; recorded here", len(oe), o, err)
+			keep = append(keep, oe...)
+			continue
+		}
+		r.Forwarded.Add(uint64(len(oe)))
+	}
+	return keep
 }

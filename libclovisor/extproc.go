@@ -106,6 +106,10 @@ type ExtProcServer struct {
 	// the hook signed into it, and it is decided against the upstream its
 	// path names.
 	Relayed *Relay
+	// Peers, with replicas (milestone 8.4), forwards a stream whose Actor
+	// another replica owns to it; Forwarded counts them.
+	Peers     *Peers
+	Forwarded atomic.Uint64
 
 	events  chan<- AuditEvent
 	dropped atomic.Uint64
@@ -241,6 +245,20 @@ func (s *ExtProcServer) Close() {
 
 // Process handles one HTTP stream from Envoy.
 func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer) error {
+	if s.Peers != nil && forwardedFrom(stream.Context()) == "" {
+		// Replicas (milestone 8.4): the Actor's owner decides.
+		first, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if owner := s.streamOwner(first); owner != "" && owner != s.Peers.Self() {
+			return s.forward(stream, first, owner)
+		}
+		stream = &replayStream{ExternalProcessor_ProcessServer: stream, first: first}
+	}
 	var st *streamState // set when this stream's body or JSON-RPC is inspected
 	defer func() { st.done(s) }()
 	// A held ask extends Envoy's timer for the message it answers.

@@ -76,6 +76,11 @@ var (
 	rlUp        = flag.String("relay-upstreams", "", "Substrate identity: comma-separated hosts the relay serves: host or https://host[:port] (TLS), http://host[:port] (cleartext, in the cluster)")
 	rlKey       = flag.String("relay-key", "", "Substrate identity: file with the relay's signing key (32 bytes or more), shared by replicas; default: one per process")
 	rlCA        = flag.String("relay-upstream-ca", "", "Substrate identity: the trust store the relay's Envoy verifies TLS upstreams with, as it sees the file system (default "+clovisor.DefaultRelayUpstreamCA+")")
+	prService   = flag.String("peers-service", "", "Substrate identity: run as one of several replicas (milestone 8.4): the headless Service whose SRV records (port \"peer\") list them, e.g. clovisor-peers.clovisor-system.svc.cluster.local")
+	prListen    = flag.String("peer-listen", "", "Substrate identity, with -peers-service: where other replicas forward streams and events, e.g. 0.0.0.0:9445 (TLS, with -gateway-cert and -gateway-client-ca)")
+	prName      = flag.String("peer-server-name", "", "Substrate identity, with -peers-service: the name in every replica's serving certificate, e.g. clovisor.clovisor-system.svc")
+	prSelf      = flag.String("replica", "", "Substrate identity, with -peers-service: this replica's name, as the headless Service lists it (default: the host name)")
+	prIDs       = flag.String("peer-ids", clovisor.ClovisorPeer, "Substrate identity, with -peers-service: comma-separated URI names a replica's client certificate must carry one of")
 	sbListen    = flag.String("sandbox-listen", "", "Substrate identity: take gVisor sandbox points from Clovisor's sandbox sinks over TLS here, e.g. 0.0.0.0:9444 (the -gateway-cert and -gateway-client-ca serve it)")
 	sbPeers     = flag.String("sandbox-peers", clovisor.SandboxSinkPeer, "Substrate identity: comma-separated URI names a sink's client certificate must carry one of")
 )
@@ -186,6 +191,8 @@ func main() {
 		Gateway: clovisor.GatewayTLS{Addr: addrFlag("-gateway-listen", *gwListen), CertFile: *gwCert, KeyFile: *gwKey,
 			ClientCA: *gwCA, Peers: splitList(*gwPeers)},
 		Sandbox: clovisor.GatewayTLS{Addr: addrFlag("-sandbox-listen", *sbListen), Peers: splitList(*sbPeers)},
+		Peers: clovisor.PeerOptions{Service: *prService, Self: *prSelf, ServerName: *prName,
+			Listen: clovisor.GatewayTLS{Addr: addrFlag("-peer-listen", *prListen), Peers: splitList(*prIDs)}},
 		Relay: clovisor.RelayOptions{Listen: addrFlag("-relay-listen", *rlListen), Host: *rlHost, Port: uint16(*rlPort),
 			Upstreams: splitList(*rlUp), KeyFile: *rlKey, UpstreamCA: *rlCA},
 		Substrate: clovisor.SubstrateOptions{Addr: *subAddr, CAFile: *subCA, ServerName: *subName,

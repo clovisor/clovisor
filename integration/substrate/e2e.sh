@@ -59,6 +59,8 @@ RELAY_MODEL=${RELAY}/mockmodel.${TARGET_NS}.svc.cluster.local
 MCP_URL=http://mcp.${TARGET_NS}.svc.cluster.local
 RELAY_MCP=${RELAY}/mcp.${TARGET_NS}.svc.cluster.local/mcp
 RELAY_ACTOR=${RELAY_ACTOR:-clovisor-relay}
+# Clovisor's replicas (8.4).
+REPLICAS=${CLOVISOR_REPLICAS:-2}
 
 for t in kubectl kubectl-ate curl python3 docker go openssl; do
   command -v "$t" >/dev/null || { echo "e2e: needs $t" >&2; exit 1; }
@@ -157,14 +159,48 @@ fi
 [[ $# -eq 0 ]] || { echo "usage: $0 [--cleanup]" >&2; exit 2; }
 : "${CLOVISOR_IMAGE:?set CLOVISOR_IMAGE (make substrate-e2e does)}"
 
-# agentctl in Clovisor's pod.
-agentctl() { ${K} -n "${NS}" exec deploy/clovisor -- agentctl "$@"; }
+# Clovisor's replicas (8.4): pod names, sorted.
+cpods() { ${K} -n "${NS}" get pod -l app=clovisor -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort; }
+# agentctl in a Clovisor pod: the first, or POD= the one named.
+agentctl() { ${K} -n "${NS}" exec "pod/${POD_AT:-$(cpods | head -1)}" -c clovisor -- agentctl "$@"; }
+# agentctl in each replica, the outputs one after another.
+agentctl_all() { local p; for p in $(cpods); do POD_AT=${p} agentctl "$@"; done; }
+# Every replica's log.
+clogs() { local p; for p in $(cpods); do ${K} -n "${NS}" logs "pod/${p}" -c clovisor 2>/dev/null; done; }
 
-# The run Clovisor started, or restored, for an Actor's UID, from its log
-# (UID [ATESPACE ACTOR]).
+# replicas_ready: each replica lists all REPLICAS, then a listing interval
+# more, so none decides alone an Actor another owns.
+replicas_ready() {
+  local p n seen
+  for _ in $(seq 1 30); do
+    seen=0
+    for p in $(cpods); do
+      n=$(POD_AT=${p} agentctl status 2>/dev/null | sed -n 's/^Replica  *\S*, of \(.*\);.*/\1/p' | tr ',' '\n' | grep -c .)
+      [[ "${n}" == "${REPLICAS}" ]] && seen=$((seen+1))
+    done
+    [[ "${seen}" == "${REPLICAS}" ]] && break
+    sleep 2
+  done
+  if [[ "${seen}" == "${REPLICAS}" ]]; then
+    pass "${REPLICAS} replicas, each listing all of them: $(cpods | paste -sd' ' -)"
+  else
+    fail "replicas: ${seen} of ${REPLICAS} list them all ($(agentctl_all status 2>&1 | grep '^Replica' | paste -sd';' -))"
+  fi
+  sleep 6
+}
+
+# The run Clovisor started, or restored, for an Actor's UID, from its
+# replicas' logs (UID [ATESPACE ACTOR]).
 actor_run() {
-  ${K} -n "${NS}" logs deploy/clovisor 2>/dev/null |
-    sed -n "s|.*run api: run \([0-9a-f]*\) for Actor ${2:-${ATESPACE}}/${3:-${ACTOR}} (uid $1[,)].*|\1|p" | tail -1
+  clogs | sed -n "s|.*run api: run \([0-9a-f]*\) for Actor ${2:-${ATESPACE}}/${3:-${ACTOR}} (uid $1[,)].*|\1|p" | tail -1
+}
+# The replica holding run RUN, from the logs.
+run_pod() {
+  local p
+  for p in $(cpods); do
+    # Read whole: grep -q stopping early would fail the pipe (pipefail).
+    grep -q "run api: run $1 for Actor" <<<"$(${K} -n "${NS}" logs "pod/${p}" -c clovisor 2>/dev/null)" && { echo "${p}"; return; }
+  done
 }
 
 # actor_uid [ATESPACE ACTOR]
@@ -178,7 +214,7 @@ run_timeline() {
   local tl=""
   for _ in $(seq 1 30); do
     # Ended: a run restored after a restart has a partial timeline before.
-    if tl=$(agentctl events --json "$1" 2>/dev/null) && grep -q '"ended_at"' <<<"${tl}"; then break; fi
+    if tl=$(POD_AT=$(run_pod "$1") agentctl events --json "$1" 2>/dev/null) && grep -q '"ended_at"' <<<"${tl}"; then break; fi
     tl=""
     sleep 3
   done
@@ -274,12 +310,20 @@ fi
 
 log "deploy Clovisor (${CLOVISOR_IMAGE})"
 ${K} create namespace "${NS}" >/dev/null 2>&1 || true
+# Before 8.4, a Deployment with one volume: the StatefulSet replaces it.
+${K} -n "${NS}" delete deployment clovisor --ignore-not-found >/dev/null 2>&1 || true
+${K} -n "${NS}" delete pvc clovisor-state --ignore-not-found --wait=false >/dev/null 2>&1 || true
+# The relay's signing key, shared by the replicas.
+${K} -n "${NS}" get secret clovisor-relay-key >/dev/null 2>&1 ||
+  ${K} -n "${NS}" create secret generic clovisor-relay-key --from-literal=key="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" >/dev/null
 ${K} -n "${NS}" create configmap clovisor-policy --from-file="${ROOT}/deploy/substrate/policy" --dry-run=client -o yaml | ${K} apply -f - >/dev/null
 # The relay (8.1) serves the scripted model too.
 sed -e "s|\${CLOVISOR_IMAGE}|${CLOVISOR_IMAGE}|" -e "s|^\( *- -relay-upstreams=.*\)$|\1,${MODEL_URL},${MCP_URL}|" \
+  -e "s|^\(  replicas:\) [0-9]*$|\1 ${REPLICAS}|" \
   "${ROOT}/deploy/substrate/clovisor.yaml" | ${K} apply -f - >/dev/null
-${K} -n "${NS}" rollout restart deployment/clovisor >/dev/null
-${K} -n "${NS}" rollout status deployment/clovisor --timeout=180s
+${K} -n "${NS}" rollout restart statefulset/clovisor >/dev/null
+${K} -n "${NS}" rollout status statefulset/clovisor --timeout=300s
+replicas_ready
 
 log "grant Clovisor read access to Actors (a global viewer)"
 grant add
@@ -327,7 +371,10 @@ fi
 
 RUN1=$(actor_run "${UID1}")
 [[ -n "${RUN1}" ]] && pass "Clovisor's run ${RUN1} is the Actor (uid ${UID1})" || fail "no run in Clovisor for uid ${UID1}"
-agentctl status 2>/dev/null | grep -q "Active runs *1" && pass "agentctl status: one active run" || fail "agentctl status: $(agentctl status 2>&1 | grep -i 'active runs')"
+ACTIVE=$(agentctl_all status 2>/dev/null | sed -n 's/^Active runs *\([0-9]*\).*/\1/p' | awk '{s+=$1} END {print s+0}')
+[[ "${ACTIVE}" == 1 ]] && pass "agentctl status: one active run, across the replicas" || fail "agentctl status: ${ACTIVE} active runs across the replicas"
+[[ "$(clogs | grep -c "run api: run ${RUN1} for Actor")" == 1 ]] && pass "the Actor's run is on one replica, $(run_pod "${RUN1}")" ||
+  fail "run ${RUN1} started on more than one replica"
 
 log "lifecycle: the Actor deleted, its run ends, with its timeline"
 stop_proxy
@@ -392,13 +439,14 @@ fetch "http://${TARGET}/"
 expect "GET ${TARGET}/ as the new Actor" 200
 RUN2=$(actor_run "${UID2}")
 [[ -n "${RUN2}" && "${RUN2}" != "${RUN1}" ]] && pass "uid ${UID2} has its own run ${RUN2}" || fail "uid ${UID2}: run '${RUN2}' (the old was ${RUN1})"
-POD=$(${K} -n "${NS}" get pod -l app=clovisor -o jsonpath='{.items[0].metadata.name}')
-${K} -n "${NS}" scale deployment/clovisor --replicas=0 >/dev/null
-${K} -n "${NS}" wait --for=delete pod/"${POD}" --timeout=120s >/dev/null 2>&1 || true
+PODS=$(cpods)
+${K} -n "${NS}" scale statefulset/clovisor --replicas=0 >/dev/null
+for p in ${PODS}; do ${K} -n "${NS}" wait --for=delete pod/"${p}" --timeout=120s >/dev/null 2>&1 || true; done
 fetch "http://${TARGET}/"
 [[ "${CODE}" != 200 ]] && pass "GET ${TARGET}/ with Clovisor down: not sent (${CODE} ${BODY:0:120})" || fail "GET ${TARGET}/ with Clovisor down was sent"
-${K} -n "${NS}" scale deployment/clovisor --replicas=1 >/dev/null
-${K} -n "${NS}" rollout status deployment/clovisor --timeout=180s >/dev/null
+${K} -n "${NS}" scale statefulset/clovisor --replicas="${REPLICAS}" >/dev/null
+${K} -n "${NS}" rollout status statefulset/clovisor --timeout=300s >/dev/null
+replicas_ready
 for _ in $(seq 1 20); do
   fetch "http://${TARGET}/"
   [[ "${CODE}" == 200 ]] && break
@@ -406,8 +454,8 @@ for _ in $(seq 1 20); do
 done
 expect "GET ${TARGET}/ with Clovisor back" 200
 # Its state is a volume: the Actor keeps its run, grants and timeline.
-${K} -n "${NS}" logs deploy/clovisor 2>/dev/null | grep -q "run ${RUN2} for Actor ${ATESPACE}/${ACTOR} (uid ${UID2}) restored" &&
-  pass "the restarted Clovisor took back the Actor's run ${RUN2}" || fail "run ${RUN2} was not restored: $(${K} -n "${NS}" logs deploy/clovisor 2>/dev/null | grep -E 'restore|run api' | tail -3)"
+grep -q "run ${RUN2} for Actor ${ATESPACE}/${ACTOR} (uid ${UID2}) restored" <<<"$(clogs)" &&
+  pass "the restarted Clovisor took back the Actor's run ${RUN2}" || fail "run ${RUN2} was not restored: $(clogs | grep -E 'restore|run api' | tail -3)"
 RUN2B=$(actor_run "${UID2}")
 [[ "${RUN2B}" == "${RUN2}" ]] && pass "the Actor's requests after the restart are in the same run" || fail "after the restart, uid ${UID2} has run '${RUN2B}', not ${RUN2}"
 stop_proxy
@@ -492,7 +540,7 @@ fi
 REFUSED=$(${K} -n "${NS}" logs daemonset/clovisor-sandbox 2>/dev/null | grep -c "refused a sandbox" || true)
 [[ "${REFUSED}" == 0 ]] && pass "the sink attributed every sandbox that connected" || fail "the sink refused ${REFUSED} sandboxes: $(${K} -n "${NS}" logs daemonset/clovisor-sandbox | grep 'refused a sandbox' | tail -2)"
 
-if agentctl status 2>/dev/null | grep -E "^  \S+: [0-9]+ sandboxes accepted, 0 refused$" >"${WORK}/sinks.txt"; then
+if agentctl_all status 2>/dev/null | grep -E "^  \S+: [0-9]+ sandboxes accepted, 0 refused$" | sort -u >"${WORK}/sinks.txt" && [[ -s "${WORK}/sinks.txt" ]]; then
   pass "agentctl status: the sinks report, none refused ($(wc -l <"${WORK}/sinks.txt") nodes)"
 else
   fail "agentctl status's sandbox sinks: $(agentctl status 2>&1 | sed -n '/^Sandboxes/,$p')"
@@ -680,9 +728,12 @@ relay_checks() {
     ASK_OUT=""
     ( RUN_MAX=120 post /v1/chat/completions '{"model":"mock","messages":[{"role":"user","content":"hi"}]}'
       printf '%s' "${OUT}" >"${out}" ) &
-    local bg=$! id=""
+    local bg=$! id="" apod=""
     for _ in $(seq 1 30); do
-      id=$(agentctl pending 2>/dev/null | awk 'NR>1 && $3=="pending" && $4=="POST" {print $1; exit}')
+      for apod in $(cpods); do
+        id=$(POD_AT=${apod} agentctl pending 2>/dev/null | awk 'NR>1 && $3=="pending" && $4=="POST" {print $1; exit}')
+        [[ -n "${id}" ]] && break
+      done
       [[ -n "${id}" ]] && break
       sleep 1
     done
@@ -690,7 +741,7 @@ relay_checks() {
       fail "ask: no request held ($(agentctl pending 2>&1 | head -3 | tr '\n' ' '))"; wait "${bg}" 2>/dev/null; return
     fi
     sleep 3 # held past the gateway's 2s hook timeout
-    agentctl "${verdict}" "${id}" >/dev/null 2>&1 || fail "agentctl ${verdict} ${id} in Clovisor's pod: $(agentctl "${verdict}" "${id}" 2>&1)"
+    POD_AT=${apod} agentctl "${verdict}" "${id}" >/dev/null 2>&1 || fail "agentctl ${verdict} ${id} in ${apod}: $(POD_AT=${apod} agentctl "${verdict}" "${id}" 2>&1)"
     wait "${bg}" 2>/dev/null
     ASK_OUT=$(cat "${out}" 2>/dev/null || true)
   }
@@ -776,6 +827,16 @@ relay_checks() {
     fail "the hook recorded requests to the relay itself" || pass "no decision on the relay itself: the relay records each request once"
 }
 relay_checks
+
+log "replicas (8.4): each Actor's run on its owner"
+RRUN=$(actor_run "$(clogs | sed -n "s|.*run api: run [0-9a-f]* for Actor ${SBX_NS}/${RELAY_ACTOR} (uid \([^,)]*\).*|\1|p" | tail -1)" "${SBX_NS}" "${RELAY_ACTOR}")
+[[ -n "${RRUN}" && "$(clogs | grep -c "run api: run ${RRUN} for Actor ${SBX_NS}/${RELAY_ACTOR} (uid")" == 1 ]] &&
+  pass "the relay's Actor had one run, on $(run_pod "${RRUN}"), whichever replica its requests reached" ||
+  fail "the relay's Actor's runs: $(clogs | grep "for Actor ${SBX_NS}/${RELAY_ACTOR} (uid" | sed 's/.*run api: //' | paste -sd';' -)"
+agentctl_all status 2>/dev/null | grep -A1 '^Replica' | sed 's/^/   /' || true
+FWD=$(agentctl_all status 2>/dev/null | sed -n 's/.*owners: \([0-9]*\) gateway requests, \([0-9]*\) relay requests, \([0-9]*\) sandbox events/\1 \2 \3/p' |
+  awk '{g+=$1; r+=$2; s+=$3} END {print g+0, r+0, s+0}')
+info "forwarded to their owners, all replicas: ${FWD% * *} gateway requests, $(cut -d' ' -f2 <<<"${FWD}") relay requests, ${FWD##* } sandbox events"
 
 # Only Substrate's gateway reaches the relay.
 ${K} -n default run clovisor-outsider --image=busybox:1.37.0 --restart=Never --command -- sleep 300 >/dev/null 2>&1 || true

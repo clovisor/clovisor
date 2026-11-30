@@ -139,6 +139,7 @@ place:
 | 8.1 the relay: an Envoy in Clovisor's pod, named by an Actor's base URL. The gateway's hook verifies the Actor, strips its `x-clovisor-*` headers and signs its run into the request (HMAC over run, method, authority, path; 30 s); the relay's ext_proc takes the run from that alone and decides the request against the upstream the path names, as explicit mode on a node, then routes it there. Recorded once, `via the relay`. Found: a cached NotFound refused an Actor created again under a deleted one's name; no longer cached. | [8.1 status](#81-status-2026-11-30) |
 | 8.2 body rules for Actors, through the relay: content rules, model lists, budgets and held asks enforced as on a node, and real would-denies under audit. Asks on Actors' requests decided by the node agent's user from Clovisor's pod. The ActorTemplate receipt places relayed rules at the relay (`--relay-upstreams`). A `relay-demo` profile and template in the kind e2e. | [8.2 status](#82-status-2026-11-30) |
 | 8.3 remote MCP for Actors, through the relay: tool policy, `tools/list` filtering and pinning, and sampling control, as for remote MCP on a node. The receipt places relayed MCP servers at the relay. The scripted model serves MCP under a host of its own in the kind e2e. | [8.3 status](#83-status-2026-11-30) |
+| 8.4 replicas: a StatefulSet; each Actor owned by one replica (rendezvous hashing over the ready replicas the headless Service lists); a replica that gets another's Actor, from the gateway, the relay or a sandbox sink, forwards the stream or events to the owner over mTLS. Moved runs end once two checks agree. Hashing in Substrate's gateway, as planned, is not possible. | [8.4 status](#84-status-2026-11-30) |
 
 ---
 
@@ -6162,6 +6163,86 @@ Still to do:
 - an agent's own MCP client through the relay (Claude Code with an
   `http` server in its MCP config), not only curl;
 - 8.4: replicas;
+- the spend summary could count budget refusals with the spend.
+
+#### 8.4 status (2026-11-30)
+
+Decided: forward to the owner. The plan had replicas made sticky by
+hashing in Substrate's gateway. That cannot be done: the gateway reaches
+Clovisor through a cluster that resolves its Service to one address, so
+kube-proxy picks a replica per connection, and Envoy's ext_proc stream
+has no hash policy. Shared state (a database for grants, counters, asks
+and timelines) was the larger change; active/standby gives no scale-out.
+
+Implemented:
+- **Ownership** (`libclovisor/peers.go`): each Actor is owned by one
+  replica, by rendezvous hashing of its atespace and name over the
+  replicas the headless `clovisor-peers` Service's SRV records list as
+  ready, the replica itself always included, listed every 5 s. FNV-1a
+  alone spread the maximum poorly (one replica of three owned 54% of
+  3,000 Actors); a splitmix64 finalizer evens it.
+- **Forwarding** (`libclovisor/peer_forward.go`): on a new stream, the
+  gateway's ext_proc and the relay's read the first message and find the
+  owner: from the Actor's identity attribute, or from the relay token,
+  which now names the replica that signed it (inside the HMAC). If the
+  owner is another replica, the stream is relayed to its peer listener
+  (9445, TLS 1.3, the servicedns certificate; clients by the clovisor
+  ServiceAccount's podidentity certificate), message by message, both
+  ways. A forwarded stream is decided where it lands, never forwarded
+  again. If the owner cannot be reached, the request gets a narrated
+  `503` naming it, not a decision here.
+- **Sandbox events** of an Actor another replica owns are posted to that
+  replica's sandbox listener, which admits replicas too; events whose
+  owner cannot be told or reached are recorded here.
+- **Moved runs end:** every 15 s a replica ends the runs of Actors
+  another owns, once two checks agree ("the Actor moved to replica X").
+- **`agentctl status`** names the replica, the ones it lists, its Actor
+  runs, and what it forwarded.
+- **Asks** are held on the owner; `agentctl pending` there lists them.
+- **`clovisor.yaml`:** a StatefulSet of 2 (`Parallel`), a volume per
+  replica (`volumeClaimTemplates`), the headless `clovisor-peers`
+  Service, port 9445 open in the NetworkPolicy (mTLS), and the relay key
+  from the `clovisor-relay-key` Secret.
+
+Tests:
+- `TestRendezvous`: the owner is independent of the list's order; three
+  replicas each own over 800 of 3,000 Actors; removing one moves only
+  its Actors.
+- `TestReplicaForwarding`, two replicas over real gRPC and TLS: a request
+  to the replica that does not own the Actor is decided by the owner, in
+  its run, none on the first; its own Actors it decides itself; a stream
+  marked forwarded is decided where it lands; an owner listed but gone
+  gets `503` naming it, and no run here. With forwarding off, it fails.
+- `TestPeerListener`: another workload's certificate is not served; a
+  replica's stream not marked forwarded is refused.
+- `TestReplicaRelayAndSandbox`: the owner signs the relay token; the
+  relay's request at the other replica is forwarded and decided by the
+  owner; a sink's events at the other replica reach the owner's run.
+- `TestEndMovedActors`: ended on the second sighting, kept on one.
+- `-race` on these.
+- `make substrate-e2e` on kind (arm64, two replicas, Claude Code only),
+  74 of 74: both replicas list each other; each Actor's run is on one
+  replica; Clovisor scaled to zero and back to two takes back the
+  Actor's run, its requests after in the same run and one timeline; the
+  relay's Actor had one run, on one replica. Forwarded, across the run:
+  46 gateway requests and 25 sandbox events. The relay's Service sent
+  every relay request to the owner in this run, so relay forwarding is
+  covered by the unit test only.
+
+Found on the way:
+- **A grep that stops early fails a pipe.** With `pipefail`, `grep -q`
+  ending a pipe of several `kubectl logs` made the restored-run check
+  fail though the line was there.
+- **Disk.** Each e2e pushes new image layers to kind's registry: its
+  garbage collection (`registry garbage-collect --delete-untagged`)
+  reclaimed 1.8 GB.
+
+Still to do:
+- a replica that comes up before it has listed the others decides its
+  Actors alone for up to 5 s; the e2e waits a listing interval;
+- forwarding is per stream: the data stays on the replica it reached;
+- the operator finds a run's replica by its log;
+- an agent's own MCP client through the relay;
 - the spend summary could count budget refusals with the spend.
 
 ---

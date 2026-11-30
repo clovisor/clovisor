@@ -16,6 +16,15 @@
 # then calls the upstream. Only the gateway can reach it (the
 # NetworkPolicy below), and the hook signs each request with the Actor's
 # run. -relay-upstreams lists what it serves.
+#
+# Replicas (milestone 8.4): a StatefulSet. Each Actor is owned by one
+# replica, which holds its run; a replica that gets another's Actor (from
+# the gateway, the relay's Service or a sandbox sink) forwards it to the
+# owner over mTLS on 9445, finding the replicas through the headless
+# clovisor-peers Service. The relay's signing key is shared, from the
+# clovisor-relay-key Secret, which must exist first:
+#   kubectl -n clovisor-system create secret generic clovisor-relay-key \
+#     --from-literal=key=$(openssl rand -hex 32)
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -78,32 +87,37 @@ spec:
   - ports:
     - { port: extproc }
     - { port: sandbox }
+    - { port: peer }
 ---
-# Clovisor's state: the grants of live runs and every run's timeline.
-# The cluster's default StorageClass; ReadWriteOnce, with one replica.
+# The replicas, for each other (milestone 8.4): its SRV records list the
+# ready ones, by pod name.
 apiVersion: v1
-kind: PersistentVolumeClaim
+kind: Service
 metadata:
-  name: clovisor-state
+  name: clovisor-peers
   namespace: clovisor-system
 spec:
-  accessModes: [ReadWriteOnce]
-  resources:
-    requests:
-      storage: 1Gi
+  clusterIP: None
+  selector:
+    app: clovisor
+  ports:
+  - name: peer
+    port: 9445
+    targetPort: peer
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: clovisor
   namespace: clovisor-system
   labels:
     app: clovisor
 spec:
-  # One: runs are this pod's, and its state volume is ReadWriteOnce.
-  replicas: 1
-  strategy:
-    type: Recreate
+  replicas: 2
+  serviceName: clovisor-peers
+  # Started and stopped together: an Actor's owner is the hash's pick
+  # among the ready replicas, whatever their order.
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app: clovisor
@@ -145,11 +159,17 @@ spec:
         # host or https://host[:port] for TLS, http://host[:port] for
         # cleartext in the cluster.
         - -relay-upstreams=api.anthropic.com,api.openai.com,generativelanguage.googleapis.com
+        - -relay-key=/etc/clovisor/relay-key/key
+        - -peers-service=clovisor-peers.clovisor-system.svc.cluster.local
+        - -peer-listen=0.0.0.0:9445
+        - -peer-server-name=clovisor.clovisor-system.svc
         ports:
         - name: extproc
           containerPort: 9443
         - name: sandbox
           containerPort: 9444
+        - name: peer
+          containerPort: 9445
         # Ready once the run API answers, which is after ext_proc listens.
         readinessProbe:
           exec:
@@ -162,6 +182,7 @@ spec:
             drop: ["ALL"]
         volumeMounts:
         - { name: policy, mountPath: /etc/clovisor/policy, readOnly: true }
+        - { name: relay-key, mountPath: /etc/clovisor/relay-key, readOnly: true }
         - { name: runtime, mountPath: /run/clovisor }
         - { name: state, mountPath: /var/lib/clovisor }
         - { name: servicedns, mountPath: /run/servicedns.podcert.ate.dev, readOnly: true }
@@ -191,13 +212,11 @@ spec:
       - name: policy
         configMap:
           name: clovisor-policy
+      - name: relay-key
+        secret:
+          secretName: clovisor-relay-key
       - name: runtime
         emptyDir: {}
-      # Timelines and the grants file: on a volume, an Actor's run outlives
-      # a restart of this pod (its timeline continues, its grants are kept).
-      - name: state
-        persistentVolumeClaim:
-          claimName: clovisor-state
       - name: servicedns
         projected:
           sources:
@@ -224,3 +243,14 @@ spec:
                 matchLabels:
                   podcert.ate.dev/canarying: live
               path: trust-bundle.pem
+  # Each replica's timelines and grants file, for the Actors it owns: on a
+  # volume of its own, its runs outlive a restart (their timelines
+  # continue, their grants are kept). The cluster's default StorageClass.
+  volumeClaimTemplates:
+  - metadata:
+      name: state
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources:
+        requests:
+          storage: 1Gi

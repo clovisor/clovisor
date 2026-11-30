@@ -52,7 +52,7 @@ func TestRelayToken(t *testing.T) {
 	}
 	now := time.Unix(1_800_000_000, 0)
 	r.now = func() time.Time { return now }
-	tok := r.sign(0x4000000000000007, "abc123", "POST", "Relay.ns.svc.cluster.local", "/api.example.com/v1/x?y=1")
+	tok := r.sign(0x4000000000000007, "abc123", "", "POST", "Relay.ns.svc.cluster.local", "/api.example.com/v1/x?y=1")
 	cg, id, err := r.verify(tok, "POST", "relay.ns.svc.cluster.local", "/api.example.com/v1/x?y=1")
 	if err != nil || cg != 0x4000000000000007 || id != "abc123" {
 		t.Fatalf("verify: %x %s %v", cg, id, err)
@@ -62,7 +62,8 @@ func TestRelayToken(t *testing.T) {
 		"another method": {tok, "GET", "/api.example.com/v1/x?y=1"},
 		"another run":    {strings.Replace(tok, ".abc123.", ".abc124.", 1), "POST", "/api.example.com/v1/x?y=1"},
 		"no token":       {"", "POST", "/api.example.com/v1/x?y=1"},
-		"malformed":      {"v1.zz.abc.1.x", "POST", "/api.example.com/v1/x?y=1"},
+		"malformed":      {"v1.zz.abc.1.-.x", "POST", "/api.example.com/v1/x?y=1"},
+		"another owner":  {strings.Replace(tok, ".-.", ".clovisor-1.", 1), "POST", "/api.example.com/v1/x?y=1"},
 	} {
 		if _, _, err := r.verify(c[0], c[1], "relay.ns.svc.cluster.local", c[2]); err == nil {
 			t.Errorf("%s: accepted", what)
@@ -89,7 +90,7 @@ func TestRelayToken(t *testing.T) {
 	if err1 != nil || err2 != nil {
 		t.Fatal(err1, err2)
 	}
-	if _, _, err := b.verify(a.sign(1, "r", "GET", "relay", "/api.example.com/"), "GET", "relay", "/api.example.com/"); err != nil {
+	if _, _, err := b.verify(a.sign(1, "r", "clovisor-0", "GET", "relay", "/api.example.com/"), "GET", "relay", "/api.example.com/"); err != nil {
 		t.Errorf("replicas with one key: %v", err)
 	}
 }
@@ -186,7 +187,7 @@ func TestRelay(t *testing.T) {
 		}
 		return out
 	}
-	forged := map[string]string{RelayHeader: "v1.1.x.1.forged", "x-clovisor-other": "x", "content-type": "application/json"}
+	forged := map[string]string{RelayHeader: "v1.1.x.1.-.forged", "x-clovisor-other": "x", "content-type": "application/json"}
 	sent := hookPass("POST", "/llm.example/v1/messages", forged)
 	if sent[RelayHeader] == forged[RelayHeader] || sent["x-clovisor-other"] != "" || sent["content-type"] != "application/json" {
 		t.Fatalf("the hook's headers: %v", sent)

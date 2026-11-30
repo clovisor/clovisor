@@ -1997,7 +1997,7 @@ section is how to run them.
 
 | Piece | Manifest | Runs as | Needs |
 |---|---|---|---|
-| Clovisor | `deploy/substrate/clovisor.yaml`: Deployment (1 replica, `Recreate`) with the node agent and the relay's Envoy (`envoyproxy/envoy:v1.39.5`), Service (9443 gateway, 9444 sinks, 80 relay), NetworkPolicy (the relay from the gateway only), PVC `clovisor-state` | uid 65532, no capabilities, read-only root | the gateway hook; a viewer grant in Substrate; the namespace label `ate.dev/api-access: "true"` |
+| Clovisor | `deploy/substrate/clovisor.yaml`: StatefulSet (2 replicas, a volume each) with the node agent and the relay's Envoy (`envoyproxy/envoy:v1.39.5`), Service (9443 gateway, 9444 sinks, 80 relay), headless Service `clovisor-peers` (9445), NetworkPolicy (the relay from the gateway only) | uid 65532, no capabilities, read-only root | the gateway hook; a viewer grant in Substrate; the namespace label `ate.dev/api-access: "true"`; the `clovisor-relay-key` Secret |
 | Sandbox sinks (optional) | `deploy/substrate/sandbox-audit.yaml`: DaemonSet on every node | root, no capabilities, `hostPID` | a derived worker image per audited pool |
 | Policy | ConfigMap `clovisor-policy` from a directory of profiles and ceilings | read-only mount | |
 
@@ -2008,9 +2008,12 @@ section is how to run them.
    at the commit Clovisor is tested with.
 2. Build and push the image (`make substrate-image`, to
    `SUBSTRATE_REGISTRY`).
-3. Create the namespace, the policy ConfigMap, and apply
-   `clovisor.yaml` with the image filled in. Wait for the rollout: the
-   pod is ready once its run API answers (`agentctl status`).
+3. Create the namespace, the policy ConfigMap, and the relay's signing
+   key, which the replicas share:
+   `kubectl -n clovisor-system create secret generic clovisor-relay-key --from-literal=key=$(openssl rand -hex 32)`.
+   Apply `clovisor.yaml` with the image filled in, and wait for the
+   rollout: a replica is ready once its run API answers (`agentctl
+   status`).
 4. Grant Clovisor `viewer` in Substrate's global access policy.
 5. For the sandbox audit: apply `sandbox-audit.yaml`, wait for the
    DaemonSet, then move each pool to be audited onto its derived worker
@@ -2156,28 +2159,52 @@ What it changes:
   relay`: its model read from the body, its usage charged from the
   responses, its asks held, its content rules read. A rule on some
   relayed hosts and some not keeps its place, noting the relayed ones.
-- **One replica.** The signing key is the process's own unless
-  `-relay-key` names a file of 32 bytes or more, which replicas would
-  share (milestone 8.4).
+- **Replicas share the signing key**, `-relay-key`, from a Secret (see
+  Replicas below).
 
 ### Restarts and upgrades
 
-A restart, or an upgrade, does not end Actors' runs. On the state
-volume, the new pod takes back each live run, with the grants it had,
-and its timeline continues, marked `restored`, with a `gap` for the
-time Clovisor was down. Runs of Actors deleted meanwhile end when the
-pod starts. While no pod is ready, Actors' requests are refused (`500`
-at the gateway), and their first requests after it is ready can be too,
-until the gateway reconnects. Restart when a short refusal is
-acceptable.
+A restart, or an upgrade, does not end Actors' runs. On its state
+volume, a restarted replica takes back each live run, with the grants it
+had, and its timeline continues, marked `restored`, with a `gap` for the
+time it was down. Runs of Actors deleted meanwhile end when it starts.
+While no replica is ready, Actors' requests are refused (`500` at the
+gateway), and their first requests after one is ready can be too, until
+the gateway reconnects. A rolling update restarts one replica at a time:
+its Actors are refused while the others still list it, then decided by
+another replica, in new runs, until it is back (Replicas, below).
 
 A restored run keeps the profile version it was bound to, even if the
 policy changed meanwhile. To move an Actor onto a new profile, delete it
 and create it again, or clamp its run (`agentctl clamp`).
 
-The state volume is `ReadWriteOnce` and the Deployment `Recreate`, with
-one replica: an Actor's requests can reach any replica, and runs are not
-shared between pods.
+### Replicas
+
+Clovisor runs as a StatefulSet, two replicas by default (milestone 8.4).
+Each Actor is owned by one replica, picked by hashing its atespace and
+name over the replicas the headless `clovisor-peers` Service lists as
+ready. The owner holds the Actor's run: its grants, counters, held asks
+and timeline, on its own volume. Substrate's gateway, the relay's
+Service and the sandbox sinks reach any replica. One that gets another's
+Actor forwards it to the owner over mTLS on port 9445: the request's
+ext_proc stream (the gateway's or the relay's), or the sandbox events.
+The data stays where it arrived; only the decisions move.
+- **A replica going down** takes its Actors with it for as long as the
+  others still list it: their requests are refused, `503`, naming it.
+  Once it is no longer listed (it is not ready), its Actors are owned by
+  the others, and their next requests start new runs there. When it
+  comes back, they move back, and the runs it restored continue, with a
+  `gap`. A replica ends the runs of Actors it no longer owns ("the Actor
+  moved to replica X") once two checks, 15 s apart, agree.
+- **Scaling** moves only the Actors the new or removed replica gains or
+  loses.
+- **`agentctl`** reads one replica: `kubectl exec clovisor-0 …` sees
+  clovisor-0's runs, timelines and held asks. `agentctl status` names the
+  replica, the ones it sees, how many Actor runs it holds, and what it
+  forwarded. To find a run, check each replica; the log names each run
+  as it starts, on the replica that holds it.
+- **The relay's key** is the `clovisor-relay-key` Secret: a token one
+  replica signs, another verifies.
 
 ### Monitoring
 

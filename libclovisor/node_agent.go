@@ -11,6 +11,7 @@
 package clovisor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -35,6 +36,9 @@ type NodeAgent struct {
 	api        *RunAPIServer
 	extproc    *ExtProcServer
 	relayXP    *ExtProcServer // the relay's ext_proc (milestone 8.1)
+	peers      *Peers         // the other replicas (milestone 8.4)
+	peerSrv    *PeerServer
+	peersStop  context.CancelFunc
 	proxyOpts  *NodeAgentOptions
 	ca         *NodeCA
 	terminated []string // patterns in the bootstrap last written
@@ -78,6 +82,9 @@ type NodeAgentOptions struct {
 	Gateway GatewayTLS
 	// Relay, with Substrate identity, is the relay (milestone 8.1).
 	Relay RelayOptions
+	// Peers, with Substrate identity, makes this one of several replicas
+	// (milestone 8.4). Files left empty are the gateway's and Substrate's.
+	Peers PeerOptions
 	// Sandbox, with Substrate identity, takes the sandbox sinks' points
 	// (milestone 7.5). Files left empty are the Gateway's; Peers defaults
 	// to SandboxSinkPeer.
@@ -510,6 +517,10 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 		if len(sb.Peers) == 0 {
 			sb.Peers = []string{SandboxSinkPeer}
 		}
+		if opts.Peers.Service != "" {
+			// Other replicas forward their Actors' events (milestone 8.4).
+			sb.Peers = append(sb.Peers, peerID(opts.Peers))
+		}
 		sandbox = NewSandboxReceiver(api, directory, httpEvents)
 		if err := sandbox.Listen(sb); err != nil {
 			api.Close()
@@ -517,6 +528,19 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 			return nil, fmt.Errorf("sandbox audit: %w", err)
 		}
 		fmt.Printf("sandbox: points from gVisor sandboxes' sinks on %s (TLS; clients %v)\n", sb.Addr, sb.Peers)
+	}
+	var peers *Peers
+	var peerSrv *PeerServer
+	if opts.Peers.Service != "" {
+		if !gateway {
+			return nil, fmt.Errorf("replicas (-peers-service) need Substrate identity")
+		}
+		var err error
+		if peers, peerSrv, err = startPeers(&opts, xp, rx, sandbox); err != nil {
+			api.Close()
+			closeAudit()
+			return nil, err
+		}
 	}
 
 	var gw *MCPGateway
@@ -549,6 +573,8 @@ func NewNodeAgentFromOptions(opts NodeAgentOptions) (*NodeAgent, error) {
 		api:        api,
 		extproc:    xp,
 		relayXP:    rx,
+		peers:      peers,
+		peerSrv:    peerSrv,
 		httpEvents: httpEvents,
 		policyDir:  opts.PolicyDir,
 		deployment: t.DeploymentMode(),
@@ -907,6 +933,11 @@ func (na *NodeAgent) Stop() error {
 	if na.relayXP != nil {
 		na.relayXP.Close()
 	}
+	if na.peers != nil {
+		na.peersStop()
+		na.peerSrv.Close()
+		na.peers.Close()
+	}
 	if na.sandbox != nil {
 		na.sandbox.Close()
 	}
@@ -976,6 +1007,13 @@ func (na *NodeAgent) Run() error {
 				fmt.Fprintf(os.Stderr, "relay ext_proc: %v\n", err)
 			}
 		}()
+	}
+	if na.peers != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		na.peersStop = cancel
+		go na.peers.Run(ctx)
+		go na.peerSrv.Serve()
+		go na.endMovedActors(ctx)
 	}
 	if na.resolver != nil {
 		go na.resolver.Serve()
@@ -1358,6 +1396,19 @@ func (na *NodeAgent) Status() NodeStatus {
 		st := na.sandbox.Status()
 		s.Sandbox = &st
 	}
+	if na.peers != nil {
+		r := &ReplicaStatus{Self: na.peers.Self(), Replicas: na.peers.Names(), Forwarded: na.extproc.Forwarded.Load()}
+		if na.relayXP != nil {
+			r.RelayForwarded = na.relayXP.Forwarded.Load()
+		}
+		if na.sandbox != nil {
+			r.SandboxForwarded = na.sandbox.Forwarded.Load()
+		}
+		if na.api != nil {
+			r.Owned = na.api.ActorRunCount()
+		}
+		s.Replica = r
+	}
 	if na.api != nil {
 		s.ActiveRuns = na.api.ActiveRuns()
 		if r := na.restored; r.Restored+r.Gone > 0 {
@@ -1371,4 +1422,20 @@ func (na *NodeAgent) Status() NodeStatus {
 		}
 	}
 	return s
+}
+
+// endMovedActors ends, every 15s, the runs of Actors another replica now
+// owns (milestone 8.4).
+func (na *NodeAgent) endMovedActors(ctx context.Context) {
+	strikes := map[string]bool{}
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			na.api.EndMovedActors(func(a ActorRef) string { return na.peers.Owner(a.String()) }, na.peers.Self(), strikes)
+		}
+	}
 }

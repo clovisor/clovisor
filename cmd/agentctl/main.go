@@ -558,6 +558,11 @@ func showStatus() error {
 		fmt.Printf("TLS capture   for profiles that ask: %s; Go crypto/tls, %s\n", strings.Join(s.TLSCapture, ", "), s.TLSGo)
 	}
 	fmt.Printf("Lost events   %d (ring buffer full), %d suppressed (a run over its event budget)\n", s.LostEvents, s.SuppressedEvents)
+	if r := s.Replica; r != nil {
+		fmt.Printf("Replica       %s, of %s; %d Actor runs here\n", r.Self, strings.Join(r.Replicas, ", "), r.Owned)
+		fmt.Printf("  forwarded to their owners: %d gateway requests, %d relay requests, %d sandbox events\n",
+			r.Forwarded, r.RelayForwarded, r.SandboxForwarded)
+	}
 	if sb := s.Sandbox; sb != nil {
 		fmt.Printf("Sandboxes     %d events recorded, %d for Actors Substrate lacks, %d dropped\n", sb.Events, sb.Unattributed, sb.Dropped)
 		if len(sb.Sinks) == 0 {
