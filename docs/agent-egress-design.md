@@ -150,6 +150,12 @@ place:
 |---|---|
 | The Clovisor pod's own egress restricted twice: the relay's Envoy has a virtual host per configured upstream, so it routes to those authorities alone, each on its scheme; and a `clovisor-egress` NetworkPolicy allows DNS, Substrate's API, the other replicas (9444, 9445) and HTTPS on 443 outside private ranges. In-cluster upstreams need a policy of their own. | [The relay's egress](#the-relays-egress-2026-12-01) |
 
+### 2026-12-03 — Bedrock
+
+| Change | Where |
+|---|---|
+| Bedrock for model lists and budgets: the model read from its path (`…/model/<modelId>/<operation>`, percent-decoded: model IDs, inference profiles, ARNs); usage from Converse's camelCase `usage`, a model's own usage in an invoke, and else Bedrock's token-count headers or a streamed invoke's invocation metrics; AWS event streams read frame by frame. A SigV4-signed request keeps its body and every header it signed. Claude Code on Bedrock through the relay in the kind e2e. | [Bedrock](#bedrock-2026-12-03) |
+
 ---
 
 ## 1. Provenance: what Clovisor was
@@ -6322,7 +6328,8 @@ Seen on the way:
   `relay-demo` refuses both, and it carries on.
 
 Still to do (from 8.4, and):
-- Bedrock's model, in its path in another shape, is not read;
+- ~~Bedrock's model, in its path in another shape, is not read~~
+  ([2026-12-03](#bedrock-2026-12-03));
 - ~~the weekly substrate CI has not yet run on Phase 8~~: run
   46770348212, at d640881, on GitHub's x86_64 runner: 149 of 149.
 
@@ -6371,6 +6378,98 @@ Found on the way:
 - **Replicas forward sandbox events on 9444,** the sinks' port, not the
   peer listener's. With 9445 alone, the sandbox's events were recorded on
   the replica that got them, not the owner, and its timeline lacked them.
+
+
+#### Bedrock (2026-12-03)
+
+Model lists refused Bedrock's calls: its runtime names the model in the
+path, `…/model/<modelId>/<operation>`, and its bodies name none. Its
+usage was not read, and its streams are not SSE.
+
+Implemented:
+- **The model from the path** (`bedrockModel`): the segment after the
+  last `/model/`, for `invoke`, `invoke-with-response-stream`,
+  `invoke-with-bidirectional-stream`, `converse`, `converse-stream` and
+  `count-tokens`, percent-decoded (SDKs send `:` as `%3A`, an ARN's `/`
+  as `%2F`). It is checked at headers, as Gemini's path model is. Another
+  path under `/model/` names no model, so its body must, and a Bedrock
+  body names none: refused. Lists name what Bedrock names: model IDs,
+  inference profiles (`us.anthropic.claude-*`), ARNs.
+- **Usage**, in order of preference:
+  - the model's own usage: an Anthropic model's in an invoke (as on
+    Anthropic's API), or Converse's `usage` (`inputTokens`,
+    `outputTokens`, cache reads and writes apart);
+  - else Bedrock's counts: the `X-Amzn-Bedrock-*-Token-Count` response
+    headers, for any maker's model, or a streamed invoke's
+    `amazon-bedrock-invocationMetrics`. They are used only when the
+    model's own cannot be read, since they may not split out cached
+    tokens;
+  - else the estimate.
+- **AWS event streams** (`bedrock_eventstream.go`):
+  `application/vnd.amazon.eventstream` responses read frame by frame,
+  both CRCs checked; an invoke's chunks base64-decoded, a converse's
+  events read as they are; exception frames skipped. A response that is
+  not one is estimated. Nothing in the stream is changed.
+- **The model charged** is the path's model ID, not the name an
+  Anthropic response gives, so prices and the pre-send price check name
+  the same model.
+- **SigV4.** A request whose `Authorization` is `AWS4-HMAC-SHA256` keeps
+  every header its `SignedHeaders` lists (`Accept-Encoding` is otherwise
+  removed) and its body (`include_usage` is not set). A SigV4 request
+  cannot go through the relay, whose path names the upstream; Bedrock
+  API keys (bearer) can.
+- **The scripted model** answers Bedrock's invoke for Anthropic models:
+  JSON with Bedrock's count headers, or the same events as event-stream
+  frames with the invocation metrics last. `turn.sh` runs Claude Code on
+  Bedrock (`AGENT_API=bedrock`), with no AWS credentials to sign;
+  `relay-demo` has a `model-bedrock` rule.
+
+Tests:
+- `TestPathModel`: model IDs, inference profiles, an ARN, encoded or not,
+  a path prefix; an empty or undecodable ID; other operations and
+  shapes not read.
+- `TestExtProcModel`: a model ID refused at headers, narrated; one on the
+  list allowed with a body naming none; an operation not read, refused.
+- `TestNextEventFrame`: every header type; incomplete frames waited for;
+  a bad CRC and SSE refused. `TestSigV4SignedHeaders`.
+- `TestExtProcBudgetBedrock`: an Anthropic invoke charged from its body
+  over the headers, as the model ID; another maker's from the headers;
+  Converse's usage; a streamed invoke split mid-frame, and another
+  maker's from the metrics; a streamed converse's metadata, an exception
+  frame skipped; a stream that is not one, estimated; a SigV4 request's
+  signed headers and body kept, `Accept-Encoding` removed when not
+  signed.
+- Mutation checks: the path model, event-stream reading, the headers,
+  the metrics, Converse's usage, the model charged, and either SigV4 rule
+  turned off each fail a test.
+- Claude Code 2.1.329 on Bedrock, against the scripted model: its AWS
+  SDK accepts the frames (it checks their CRCs), and its turn finishes.
+- `make substrate-e2e` on kind (arm64), Claude Code: 89 of 89. New, in
+  its relay Actor on Bedrock: a turn through the relay, its streamed
+  invokes decided whole and its tool's refusal reaching the model; a
+  model ID not on the list refused, narrated; its budget charged from
+  the event stream's usage, spent at call 19 (15 tokens a call: 2 in
+  its turn and 18 from curl), and its next turn refused, narrated; the
+  timeline's calls, refused model ID, and spend by model ID, none
+  estimated.
+
+Seen on the way:
+- **Claude Code on Bedrock retries a `403`** as expired AWS credentials,
+  10 times by default with backoff, before it shows the refusal ("AWS
+  authentication failed · … API Error: 403 <message>"). On Anthropic's
+  API a `403` ends it at once. A `400` is not retried, but a policy
+  refusal is not a malformed request, so the relay's `403` stays;
+  `turn.sh` sets `CLAUDE_CODE_MAX_RETRIES=2` on Bedrock.
+- **Claude Code asks Bedrock's control plane** for inference profiles at
+  its base URL (`GET …/inference-profiles`); refused at the relay, it
+  carries on.
+
+Still to do:
+- Bedrock's `async-invoke` (the model in a nested `modelId`) and batch
+  jobs are refused under a model list;
+- a real Bedrock account has not been tried: the framing is checked
+  against the AWS SDK's decoder, the usage fields against AWS's
+  documentation.
 
 ---
 

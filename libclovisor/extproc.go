@@ -534,8 +534,21 @@ func (s *ExtProcServer) onHeaders(ctx context.Context, req *extprocv3.Processing
 			mayInject: mayInjectUsage(d.Path), max: maxBody}
 		if m, named, _ := pathModel(d.Path); named && m != policy.ModelMissing {
 			st.budget.pathModel, st.budget.reqModel = m, m
+			_, st.budget.bedrock, _ = bedrockModel(d.Path)
 		}
-		remove := []string{"accept-encoding"}
+		// A request signed with SigV4 (Bedrock, called with AWS
+		// credentials) keeps its body and every header it signed:
+		// changing either fails its signature. include_usage is not set,
+		// and a compressed response is charged from Bedrock's headers, or
+		// estimated.
+		signed := sigV4SignedHeaders(headerValue(hm, "authorization"))
+		if signed != nil {
+			st.budget.mayInject = false
+		}
+		var remove []string
+		if !signed["accept-encoding"] {
+			remove = append(remove, "accept-encoding")
+		}
 		if st.budget.mayInject {
 			remove = append(remove, "content-length")
 		}

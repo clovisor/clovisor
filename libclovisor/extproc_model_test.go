@@ -123,6 +123,19 @@ func TestPathModel(t *testing.T) {
 		"/v1/models/a:b/c":                                                               "false||",
 		"/v1/messages":                                                                   "false||",
 		"/v1beta/tunedModels/x:generateContent":                                          "false||",
+		// Bedrock: model IDs, inference profiles and ARNs, encoded or not.
+		"/model/anthropic.claude-sonnet-4-5-20250929-v1%3A0/invoke":                                            "true|anthropic.claude-sonnet-4-5-20250929-v1:0|",
+		"/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/invoke-with-response-stream":                      "true|us.anthropic.claude-sonnet-4-5-20250929-v1:0|",
+		"/model/meta.llama4-maverick-17b-instruct-v1%3A0/converse":                                             "true|meta.llama4-maverick-17b-instruct-v1:0|",
+		"/model/amazon.nova-pro-v1%3A0/converse-stream":                                                        "true|amazon.nova-pro-v1:0|",
+		"/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fabc/converse": "true|arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc|",
+		"/bedrock/model/amazon.nova-lite-v1%3A0/count-tokens":                                                  "true|amazon.nova-lite-v1:0|",
+		"/model//invoke":                    "true||its path names an empty model",
+		"/model/%zz/converse":               "true||its path's model cannot be decoded",
+		"/model/amazon.nova-pro-v1:0/other": "false||",
+		"/model/amazon.nova-pro-v1:0":       "false||",
+		"/model/a/b/invoke":                 "false||",
+		"/async-invoke":                     "false||",
 	} {
 		m, named, why := pathModel(p)
 		if got := strings.Join([]string{map[bool]string{true: "true", false: "false"}[named], m, why}, "|"); got != want {
@@ -192,6 +205,19 @@ func TestExtProcModel(t *testing.T) {
 	if code, msg, _ := send("/v1beta/models/gpt-5:streamGenerateContent?alt=sse", nil, []byte(`{"contents":[]}`)); code != 0 {
 		t.Fatalf("path names it: %d %s", code, msg)
 	}
+	// Bedrock's path names it too, encoded: its native bodies name none.
+	bedrock := []byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":1,"messages":[]}`)
+	if code, msg, _ := send("/model/anthropic.claude-opus-4-1-20250805-v1%3A0/invoke", nil, bedrock); code != 403 ||
+		!strings.Contains(msg, `model "anthropic.claude-opus-4-1-20250805-v1:0" is not allowed`) {
+		t.Fatalf("bedrock model: %d %s", code, msg)
+	}
+	if code, msg, _ := send("/model/gpt-5/converse-stream", nil, []byte(`{"messages":[]}`)); code != 0 {
+		t.Fatalf("bedrock path names it: %d %s", code, msg)
+	}
+	// An operation not read names no model, and its body none: refused.
+	if code, _, _ := send("/model/gpt-5/invoke-async", nil, bedrock); code != 403 {
+		t.Fatalf("bedrock other operation: %d", code)
+	}
 	// gzip is decoded to read the model; other encodings are refused.
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
@@ -225,6 +251,7 @@ func TestExtProcModel(t *testing.T) {
 		"body:claude-sonnet-5-5-20261001:allow:", "body:claude-opus-5-5:deny:", "body::deny:no model named",
 		`body::deny:its body has more than one "model" field`, "query string:gpt-4o:deny:",
 		"query string:gpt-5:allow:", "query string:gpt-5:allow:", "body:gpt-4o:deny:", "path:gemini-3-pro:deny:", "path:gpt-5:allow:",
+		"path:anthropic.claude-opus-4-1-20250805-v1:0:deny:", "path:gpt-5:allow:", "body::deny:no model named",
 		"body:claude-opus-5-5:deny:",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {

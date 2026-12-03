@@ -257,7 +257,8 @@ for m in sm.get("models") or []:
 for u in sm.get("spend") or []:
     us = u.get("usage") or {}
     print("spend", u.get("host"), u.get("model", ""), "requests=%s" % u.get("requests", 0),
-          "tokens=%s" % (sum(v for v in us.values() if isinstance(v, int))), "refused=%s" % u.get("refused", 0))
+          "tokens=%s" % (sum(v for v in us.values() if isinstance(v, int))), "refused=%s" % u.get("refused", 0),
+          "estimated=%s" % u.get("estimated", 0))
 PY
 }
 
@@ -818,6 +819,50 @@ spend() {
   done
 }
 
+# relay_bedrock: Claude Code on Bedrock's API, through the relay, in its
+# relay Actor: the model in Bedrock's path (a model ID, encoded), its
+# streamed invoke an AWS event stream, the usage read from the stream's
+# events. No AWS credentials: nothing to sign.
+BEDROCK_MODEL=us.anthropic.mock-v1:0
+relay_bedrock() {
+  local from out path="/model/${BEDROCK_MODEL//:/%3A}/invoke-with-response-stream"
+  from=$(mock_lines)
+  RUN_ENV='{"AGENT_API": "bedrock"}' RUN_MAX=180 run_cmd agent-turn claude-code "MOCK-RUN: curl -s ${SECRET}"
+  out=$(mock_since "${from}")
+  [[ "${EXIT}" == 0 ]] && grep -q "mock: done" <<<"${OUT}" && grep -q "bedrock /model/${BEDROCK_MODEL}/invoke-with-response-stream" <<<"${out}" &&
+    pass "claude-code on Bedrock: a turn through the relay, its streamed invokes decided whole" ||
+    fail "claude-code on Bedrock: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200) $(grep -c bedrock <<<"${out}") Bedrock calls"
+  grep "tool-results=" <<<"${out}" | grep -q "off limits for the agents' Actors" &&
+    pass "claude-code on Bedrock: its tool's refusal reached the model" || fail "claude-code on Bedrock: the narration did not reach the model"
+  RUN_ENV='{"AGENT_API": "bedrock", "AGENT_MODEL": "us.anthropic.claude-opus-4-1-20250805-v1:0"}' RUN_MAX=180 run_cmd agent-turn claude-code "hi"
+  [[ "${EXIT}" != 0 ]] && grep -q 'claude-opus-4-1-20250805-v1:0.\{0,2\} is not allowed by rule model-bedrock' <<<"${OUT}${ERR}" &&
+    pass "claude-code on Bedrock: a model ID not on the list, read from the path, refused, the narration in its output" ||
+    fail "claude-code on Bedrock: model list: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200)"
+  # Each call is 15 tokens by the stream's own usage; estimated from its
+  # bytes, the budget would be spent in a call or two.
+  spend "${path}" '{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+  [[ "${SPENT}" == *$'\n403' ]] && grep -qi "budget" <<<"${SPENT}" && [[ "${N}" -ge 10 ]] &&
+    pass "claude-code on Bedrock: its budget charged from the event stream's usage, spent at call ${N}: 403" ||
+    fail "claude-code on Bedrock: budget: call ${N}: ${SPENT:0:300}"
+  RUN_ENV='{"AGENT_API": "bedrock"}' RUN_MAX=180 run_cmd agent-turn claude-code "hi"
+  [[ "${EXIT}" != 0 ]] && grep -q "300 tokens" <<<"${OUT}${ERR}" &&
+    pass "claude-code on Bedrock: its next turn refused, the budget's narration in its output" ||
+    fail "claude-code on Bedrock: past its budget: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200)"
+}
+
+# relay_bedrock_timeline TL: what relay_bedrock left in the run's timeline.
+relay_bedrock_timeline() {
+  local tl=$1 n
+  n=$(grep -cE "^http POST mockmodel.${TARGET_NS}.svc.cluster.local 80 /model/\S+ allow model-bedrock .*via the relay" "${tl}" || true)
+  [[ "${n}" -ge 2 ]] && pass "claude-code on Bedrock: ${n} calls via the relay, allowed by model-bedrock" ||
+    fail "claude-code on Bedrock: calls allowed by model-bedrock: ${n}"
+  grep -qE "^model mockmodel.${TARGET_NS}.svc.cluster.local \S+ us.anthropic.claude-opus-4-1-20250805-v1:0 .*denied=[1-9]" "${tl}" &&
+    pass "claude-code on Bedrock: the refused model ID, in its summary" || fail "claude-code on Bedrock: the timeline lacks the refused model ID"
+  grep -qE "^spend mockmodel.${TARGET_NS}.svc.cluster.local ${BEDROCK_MODEL} requests=[0-9]+ tokens=(3[0-9]{2}) .*estimated=0$" "${tl}" &&
+    pass "claude-code on Bedrock: the spend, by its model ID, none of it estimated" ||
+    fail "claude-code on Bedrock: the spend: $(grep "^spend .*${BEDROCK_MODEL}" "${tl}" || echo none)"
+}
+
 # relay_agent AGENT: AGENT's turns through the relay, each refusal
 # narrated to it, then its Actor's timeline.
 relay_agent() {
@@ -896,6 +941,8 @@ relay_agent() {
       fail "${agent}: past its budget: exit ${EXIT}: $(tail -3 <<<"${OUT}${ERR}" | cut -c1-200)"
   fi
 
+  [[ "${agent}" == claude-code ]] && relay_bedrock
+
   agent_down "${actor}"
   RELAY_RUNS+=("${actor} ${RUN}")
   if [[ -z "${RUN}" ]] || ! run_timeline "${RUN}" "${tl}"; then
@@ -932,6 +979,7 @@ relay_agent() {
       grep -qE "^mcp mcp.${TARGET_NS}.svc.cluster.local sampling/createMessage - deny" "${tl}" &&
       pass "claude-code: delete_repo and the sampling request refused, in its timeline" ||
       fail "claude-code: the timeline lacks the MCP refusals: $(grep '^mcp ' "${tl}" | head -5 | tr '\n' ';')"
+    relay_bedrock_timeline "${tl}"
   fi
   grep -q "^http GET ${TARGET} 80 /secret deny no-secret" "${tl}" &&
     pass "${agent}: its tool's GET /secret, refused at the gateway as before" || fail "${agent}: the timeline lacks the tool's refused request"

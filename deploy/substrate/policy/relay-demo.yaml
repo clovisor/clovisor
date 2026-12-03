@@ -2,9 +2,10 @@
 # a coding agent whose base URL is Clovisor's relay, so its model calls
 # reach Clovisor whole. Each rule here needs the body, a response or a
 # person, which beside Substrate's gateway alone would be refused: a
-# model list and a token budget on the Anthropic, OpenAI Responses and
-# Gemini APIs (Claude Code's, Codex's and Gemini CLI's; Gemini's names the
-# model in its path), a person's approval for the Chat Completions API
+# model list and a token budget on the Anthropic, OpenAI Responses,
+# Gemini and Bedrock APIs (Claude Code's, Codex's, Gemini CLI's, and
+# Claude Code's on Bedrock; Gemini's and Bedrock's name the model in the
+# path, Bedrock's as a model ID), a person's approval for the Chat Completions API
 # (OpenCode's), no AWS keys sent to the model, and tool policy for a
 # remote MCP server (milestone 8.3).
 kind: AgentProfile
@@ -30,6 +31,12 @@ spec:
         to: { fqdn: ["mockmodel.egress-target.svc.cluster.local"], ports: [80] }
         http: { methods: [POST], paths: ["/v1beta/models/*"] }
         model: { allow: ["mock"] }
+        budget: { tokens: 300 }
+        action: allow
+      - name: model-bedrock
+        to: { fqdn: ["mockmodel.egress-target.svc.cluster.local"], ports: [80] }
+        http: { methods: [POST], paths: ["/model/*"] }
+        model: { allow: ["us.anthropic.mock-*"] }
         budget: { tokens: 300 }
         action: allow
       - name: ask-chat

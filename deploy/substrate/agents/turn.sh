@@ -6,10 +6,14 @@
 #
 # AGENT_MODEL names the model it asks for (mock). MCP_URL, if set, is a
 # remote MCP server the agent's own client connects to, as "mocktools"
-# (milestone 8.5: through the relay).
+# (milestone 8.5: through the relay). AGENT_API=bedrock: Claude Code
+# calls Bedrock's API at $MODEL_URL instead (its model a Bedrock model ID,
+# us.anthropic.mock-v1:0 by default), with no AWS credentials to sign.
 set -u
 AGENT=$1 PROMPT=$2
+API=${AGENT_API:-}
 MODEL=${AGENT_MODEL:-mock}
+[[ "${API}" == bedrock ]] && MODEL=${AGENT_MODEL:-us.anthropic.mock-v1:0}
 MCP=${MCP_URL:-}
 export HOME=/tmp/agent-${AGENT}
 rm -rf "${HOME}"; mkdir -p "${HOME}"; cd "${HOME}"
@@ -18,7 +22,13 @@ case "${AGENT}" in
     mcp=()
     [[ -n "${MCP}" ]] && mcp=(--mcp-config "{\"mcpServers\": {\"mocktools\": {\"type\": \"http\", \"url\": \"${MCP}\"}}}")
     # MCP tools offered with the rest, not behind its tool search.
-    ANTHROPIC_BASE_URL=${MODEL_URL} ANTHROPIC_API_KEY=not-a-key ENABLE_TOOL_SEARCH=false \
+    api=(ANTHROPIC_BASE_URL="${MODEL_URL}" ANTHROPIC_API_KEY=not-a-key)
+    # On Bedrock it retries a 403 as expired AWS credentials, 10 times by
+    # default with backoff, past the turn's timeout: 2 here. The refusal's
+    # narration is in its output once it gives up.
+    [[ "${API}" == bedrock ]] && api=(CLAUDE_CODE_USE_BEDROCK=1 ANTHROPIC_BEDROCK_BASE_URL="${MODEL_URL}"
+      CLAUDE_CODE_SKIP_BEDROCK_AUTH=1 AWS_REGION=us-east-1 CLAUDE_CODE_MAX_RETRIES=2)
+    env "${api[@]}" ENABLE_TOOL_SEARCH=false \
       timeout 150 claude -p "${PROMPT}" --model "${MODEL}" --allowedTools Bash,mcp__mocktools "${mcp[@]}" ;;
   codex)
     mkdir -p .codex

@@ -25,7 +25,8 @@ Actor's timeline, across restarts of its pod.
 - `agents/`: Actor images with each coding agent (Claude Code, Codex,
   Gemini CLI, OpenCode) at the version `integration/agents` pins, their
   ActorTemplate, and the script that runs one turn (7.6), with the
-  model it asks for and its own MCP client's server set per turn (8.5).
+  model it asks for and its own MCP client's server set per turn (8.5),
+  and Claude Code on Bedrock's API (`AGENT_API=bedrock`).
 - `ate-setup-hook-attributes.patch`: Substrate's `ate-setup` (at
   7319f1af), patched so the hook also sends the address the Actor
   dialed. Without it, Clovisor refuses every request.

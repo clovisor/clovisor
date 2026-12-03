@@ -611,8 +611,18 @@ An egress rule's `model` list limits which models its requests may name.
 
 - **What is read.** The JSON body's top-level `model` field, as the
   Anthropic and OpenAI APIs take it; a `model` query parameter if the
-  request has one; and the model a path names as the Gemini API and
-  Vertex AI do, `…/models/<model>:<method>` (`/v1beta/models/gemini-3-pro:generateContent`).
+  request has one; and the model a path names:
+  - as the Gemini API and Vertex AI do, `…/models/<model>:<method>`
+    (`/v1beta/models/gemini-3-pro:generateContent`);
+  - as Bedrock's runtime does, `…/model/<modelId>/<operation>`, for
+    `invoke`, `invoke-with-response-stream`, `converse`,
+    `converse-stream` and `count-tokens`. The model ID is percent-decoded
+    (`anthropic.claude-sonnet-4-5-20250929-v1%3A0` is read as
+    `…-v1:0`). It is what Bedrock names: a model ID, an inference
+    profile (`us.anthropic.claude-*`), or an ARN. List those, not the
+    maker's model names. An application inference profile's ARN does
+    not say which model it routes to: list the ARN itself.
+
   A model in the query string or the path is checked on the request's
   headers; its body then need not name one. Entries are globs (`*`) and
   match without regard to case.
@@ -627,8 +637,8 @@ An egress rule's `model` list limits which models its requests may name.
   and calls none, so it passes on the rule alone.
 - **Uploads and other APIs.** File uploads and batch submissions carry no
   top-level `model`, so they would be refused. So would APIs that put the
-  model in the path some other way (Bedrock). Give their paths a rule of
-  their own above the model rule, as `uploads` does here.
+  model in a nested field (Bedrock's `async-invoke`). Give their paths a
+  rule of their own above the model rule, as `uploads` does here.
 - **Termination.** A model rule's hosts are terminated, as for `http` rules.
   Its body is held and checked like a content rule's (§10), and
   `no_terminate` or a `cidr` destination on a model rule is a compile error.
@@ -683,6 +693,17 @@ input.
     cache reads), and `candidatesTokenCount` with `thoughtsTokenCount` as
     output. Streamed as server-sent events (`alt=sse`) or as one JSON
     array. The model is the response's `modelVersion`, or the path's.
+  - Bedrock: for an `invoke`, the model's own usage (Anthropic's, read
+    as above); for `converse`, its `usage` (`inputTokens`,
+    `outputTokens`, and cache reads and writes apart). Streams are AWS
+    event streams (`application/vnd.amazon.eventstream`), read frame by
+    frame: a streamed invoke's chunks are decoded, and a streamed
+    converse's `metadata` event holds its usage. Where the model's usage
+    cannot be read (other makers' invoke formats), Bedrock's own counts
+    are charged: the `X-Amzn-Bedrock-*-Token-Count` response headers, or
+    a streamed invoke's `amazon-bedrock-invocationMetrics`. The model is
+    the path's model ID, which is what prices name (`match:
+    "*anthropic.claude-sonnet-4-5*"`).
 
   A token budget counts every token, cache tokens included. A cost
   budget counts them at the node's prices, by the model the response
@@ -690,6 +711,16 @@ input.
 - **What the proxy changes.**
   - It removes the request's `Accept-Encoding`, so responses arrive
     uncompressed and can be read.
+  - **Except from a request signed with AWS SigV4** (`Authorization:
+    AWS4-HMAC-SHA256`, Bedrock called with AWS credentials). The
+    signature covers its body and the headers it lists, so the proxy
+    removes none of those and changes nothing in the body. A compressed
+    response is then charged from Bedrock's headers, or estimated. SigV4
+    also covers the host and the path, so **a signed request cannot go
+    through the relay**, whose path names the upstream. Through the
+    relay, use a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), or a
+    gateway that signs. A content rule that redacts a signed request's
+    body fails its signature too, so Bedrock refuses it.
   - A streamed OpenAI chat completion reports usage only if the request
     sets `stream_options.include_usage`. The proxy sets it, and takes the
     extra usage chunk out of the response again, so the client sees what
@@ -1832,6 +1863,11 @@ It checks:
     rule, and the rule's message is in the agent's own output;
   - a model the rule does not list (`gpt-5`): refused, the narration in
     its output (Gemini CLI's from its path);
+  - Claude Code on Bedrock too (`AGENT_API=bedrock` in `turn.sh`): a
+    turn through the relay, its streamed invokes decided whole; a model
+    ID not on the `model-bedrock` list, read from the path, refused,
+    narrated; its 300-token budget charged from the event stream's
+    usage, and its next turn refused;
   - Claude Code, Codex and Gemini CLI: calls from the Actor spend the
     300-token budget, charged from the responses; the agent's next turn is refused
     with the budget's narration. OpenCode: every model call is held by
@@ -2112,6 +2148,7 @@ Envoy's image.
 | Codex | `base_url = "http://clovisor.clovisor-system.svc.cluster.local/api.openai.com/v1"` in its provider |
 | Gemini CLI | `GOOGLE_GEMINI_BASE_URL=http://clovisor.clovisor-system.svc.cluster.local/generativelanguage.googleapis.com` |
 | OpenCode | the provider's `baseURL`, as Codex's |
+| Claude Code on Bedrock | `CLAUDE_CODE_USE_BEDROCK=1`, `ANTHROPIC_BEDROCK_BASE_URL=http://clovisor.clovisor-system.svc.cluster.local/bedrock-runtime.us-east-1.amazonaws.com`, and a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`): a SigV4 signature does not survive the relay's path (§6, Budgets). Bedrock's host is regional: add it to `-relay-upstreams`. On Bedrock, Claude Code retries a `403` as expired AWS credentials, 10 times by default, before it shows the refusal; `CLAUDE_CODE_MAX_RETRIES` lowers that |
 
 All four keep the path prefix (the 8.0 spikes; §16 runs each through
 the relay, with its own MCP client too: `deploy/substrate/agents/turn.sh`

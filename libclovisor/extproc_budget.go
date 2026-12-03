@@ -32,6 +32,13 @@ import (
 //     streamed chat completion reports usage only if the request sets
 //     stream_options.include_usage, so ext_proc sets it, and removes the
 //     usage chunk the client did not ask for from the response.
+//   - Gemini-shaped: usageMetadata (milestone 8.5).
+//   - Bedrock's: the Converse API's usage (camelCase); a streamed invoke's
+//     amazon-bedrock-invocationMetrics; and, for any model, the token
+//     counts in Bedrock's response headers. Its streams are AWS event
+//     streams (bedrock_eventstream.go), not SSE. The counts Bedrock
+//     reports beside the model's are used only when the model's own usage
+//     cannot be read, as they do not split out cached tokens.
 //
 // A response with no usage it can read is charged an estimate, a token
 // per four bytes each way, and flagged. The request's Accept-Encoding is
@@ -79,8 +86,10 @@ type budgetStream struct {
 	runCg  uint64
 
 	reqModel string
-	// pathModel is the model the path named (Gemini's API), if any.
+	// pathModel is the model the path named (Gemini's API, Bedrock), if
+	// any; bedrock: Bedrock's, which also names the model charged.
 	pathModel string
+	bedrock   bool
 	reqBytes  int
 	// mayInject: the request could be an OpenAI chat or text completion,
 	// so its Content-Length was removed at headers and its body may grow.
@@ -90,17 +99,22 @@ type budgetStream struct {
 
 	status    int
 	sse       bool
+	evstream  bool // an AWS event stream (Bedrock)
 	readable  bool
 	respBytes int
 	buf       []byte
 	overflow  bool
 	max       int
 
-	usage     policy.Usage
-	seen      bool // the response reported usage
-	respModel string
-	done      bool
-	complete  bool // the response reached its end
+	usage policy.Usage
+	seen  bool // the response reported usage
+	// reported: the counts Bedrock reports beside the model's usage (its
+	// headers, or a stream's invocation metrics), if any.
+	reported     policy.Usage
+	reportedSeen bool
+	respModel    string
+	done         bool
+	complete     bool // the response reached its end
 }
 
 // mayInjectUsage reports whether a request to path could be an OpenAI
@@ -123,6 +137,11 @@ type rawUsage struct {
 	InputDetails *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
+	// Bedrock's Converse API.
+	ConvInputTokens      *int64 `json:"inputTokens"`
+	ConvOutputTokens     *int64 `json:"outputTokens"`
+	ConvCacheReadTokens  *int64 `json:"cacheReadInputTokens"`
+	ConvCacheWriteTokens *int64 `json:"cacheWriteInputTokens"`
 	// Gemini's usageMetadata (milestone 8.5).
 	PromptTokenCount        *int64 `json:"promptTokenCount"`
 	CandidatesTokenCount    *int64 `json:"candidatesTokenCount"`
@@ -146,6 +165,10 @@ func (r *rawUsage) usage() policy.Usage {
 		in := val(r.PromptTokenCount) + val(r.ToolUsePromptTokenCount)
 		cached := min(val(r.CachedContentTokenCount), in)
 		return policy.Usage{Input: in - cached, Output: val(r.CandidatesTokenCount) + val(r.ThoughtsTokenCount), CacheRead: cached}
+	case r.ConvInputTokens != nil || r.ConvOutputTokens != nil:
+		// Bedrock's Converse: cache tokens apart, as Anthropic's.
+		return policy.Usage{Input: val(r.ConvInputTokens), Output: val(r.ConvOutputTokens),
+			CacheRead: val(r.ConvCacheReadTokens), CacheWrite: val(r.ConvCacheWriteTokens)}
 	case r.PromptTokens != nil || r.CompletionTokens != nil:
 		// OpenAI chat: cached tokens are part of the prompt's.
 		var cached int64
@@ -232,6 +255,16 @@ func (b *budgetStream) observe(obj []byte) (usageOnly bool) {
 			}
 		}
 		return false
+	}
+	if bytes.Contains(obj, []byte(bedrockMetricsKey)) {
+		var v struct {
+			M *bedrockMetrics `json:"amazon-bedrock-invocationMetrics"`
+		}
+		if json.Unmarshal(obj, &v) == nil && v.M != nil && (v.M.Input != nil || v.M.Output != nil) {
+			b.reported = maxUsage(b.reported, policy.Usage{Input: val(v.M.Input), Output: val(v.M.Output),
+				CacheRead: val(v.M.CacheRead), CacheWrite: val(v.M.CacheWrite)})
+			b.reportedSeen = true
+		}
 	}
 	u, model, ok, only := responseUsage(obj)
 	if b.respModel == "" && model != "" {
@@ -374,7 +407,12 @@ func (s *ExtProcServer) unpricedBudget(b *budgetStream) *budgetOwner {
 func (s *ExtProcServer) onBudgetResponseHeaders(b *budgetStream, h *extprocv3.HttpHeaders) *extprocv3.ProcessingResponse {
 	hm := h.GetHeaders()
 	b.status, _ = strconv.Atoi(headerValue(hm, ":status"))
-	b.sse = strings.HasPrefix(strings.ToLower(headerValue(hm, "content-type")), "text/event-stream")
+	ct := strings.ToLower(headerValue(hm, "content-type"))
+	b.sse = strings.HasPrefix(ct, "text/event-stream")
+	b.evstream = strings.HasPrefix(ct, "application/vnd.amazon.eventstream")
+	if u, ok := bedrockHeaderUsage(hm); ok {
+		b.reported, b.reportedSeen = u, true
+	}
 	// Accept-Encoding was removed, so a compressed response is unexpected;
 	// its usage cannot be read, and it is charged an estimate.
 	ce := strings.ToLower(strings.TrimSpace(headerValue(hm, "content-encoding")))
@@ -401,6 +439,26 @@ func (s *ExtProcServer) onBudgetResponseBody(b *budgetStream, chunk []byte, eos 
 	resp := passResponseBody()
 	switch {
 	case !b.readable:
+	case b.evstream:
+		// Bedrock's binary frames, read as they complete.
+		b.buf = append(b.buf, chunk...)
+		for {
+			f, n, err := nextEventFrame(b.buf)
+			if err != nil {
+				b.buf, b.readable = nil, false // not a stream it can read: estimated
+				break
+			}
+			if n == 0 {
+				break
+			}
+			if f.messageType == "event" {
+				b.observe(f.usagePayload())
+			}
+			b.buf = b.buf[n:]
+		}
+		if len(b.buf) > b.max {
+			b.buf, b.overflow = nil, true
+		}
 	case b.sse:
 		b.buf = append(b.buf, chunk...)
 		var out []byte
@@ -461,14 +519,18 @@ func (s *ExtProcServer) finishBudget(b *budgetStream) {
 		return
 	}
 	b.done = true
-	u := UsageData{Host: b.d.Host, Port: b.d.Port, Method: b.d.Method, Path: b.d.Path, Status: b.status, Streamed: b.sse,
+	u := UsageData{Host: b.d.Host, Port: b.d.Port, Method: b.d.Method, Path: b.d.Path, Status: b.status, Streamed: b.sse || b.evstream,
 		Partial: !b.complete, Model: b.respModel}
-	if u.Model == "" {
+	if u.Model == "" || b.bedrock {
+		// Bedrock's model ID is what its prices and budgets name; a
+		// model's own response names it as its maker does.
 		u.Model = b.reqModel
 	}
 	switch {
 	case b.seen:
 		u.Usage = b.usage
+	case b.reportedSeen:
+		u.Usage = b.reported
 	case b.status >= 300:
 		// An error with no usage: providers do not bill those.
 		s.recordUsage(b, u)

@@ -22,8 +22,9 @@ import (
 // Model allow-lists (milestone 5.3). A request a model rule decides is
 // let through only if it names a model the rule's list admits: the
 // top-level "model" field of a JSON body, a "model" query parameter if it
-// has one, and the model a Gemini-style path names (milestone 8.5). The body is held as for content rules (extproc_body.go)
-// and checked once complete.
+// has one, and the model a path names: Gemini-style (milestone 8.5) or
+// Bedrock's. The body is held as for content rules (extproc_body.go) and
+// checked once complete.
 
 // ModelData is the model one request named and the decision on it, for
 // the run's timeline.
@@ -114,11 +115,14 @@ func queryModel(rawQuery string) (model string, named bool, why string) {
 	return vs[0], true, ""
 }
 
-// pathModel reads the model a path names as the Gemini API and Vertex AI
-// do: .../models/<model>:<method>, the model percent-decoded. named
-// reports whether the path has that shape, why whether its model could
-// not be read.
+// pathModel reads the model a path names: Bedrock's (bedrockModel), or
+// as the Gemini API and Vertex AI do, .../models/<model>:<method>, the
+// model percent-decoded. named reports whether the path has either shape,
+// why whether its model could not be read.
 func pathModel(path string) (model string, named bool, why string) {
+	if m, named, why := bedrockModel(path); named {
+		return m, named, why
+	}
 	i := strings.LastIndex(path, "/models/")
 	if i < 0 {
 		return "", false, ""
@@ -128,7 +132,34 @@ func pathModel(path string) (model string, named bool, why string) {
 	if j < 0 || strings.Contains(rest, "/") {
 		return "", false, ""
 	}
-	m, err := url.PathUnescape(rest[:j])
+	return decodedModel(rest[:j])
+}
+
+// bedrockOps are Bedrock runtime's operations on a model, the last
+// segment of /model/<modelId>/<operation>.
+var bedrockOps = map[string]bool{
+	"invoke": true, "invoke-with-response-stream": true, "invoke-with-bidirectional-stream": true,
+	"converse": true, "converse-stream": true, "count-tokens": true,
+}
+
+// bedrockModel reads the model in Bedrock runtime's path,
+// .../model/<modelId>/<operation>: a model ID, an inference profile's or
+// an ARN, percent-decoded (SDKs send its ':' and '/' encoded). Only the
+// operations above: another path under /model/ names no model here.
+func bedrockModel(path string) (model string, named bool, why string) {
+	i := strings.LastIndex(path, "/model/")
+	if i < 0 {
+		return "", false, ""
+	}
+	id, op, ok := strings.Cut(path[i+len("/model/"):], "/")
+	if !ok || !bedrockOps[op] {
+		return "", false, ""
+	}
+	return decodedModel(id)
+}
+
+func decodedModel(raw string) (model string, named bool, why string) {
+	m, err := url.PathUnescape(raw)
 	switch {
 	case err != nil:
 		return policy.ModelMissing, true, "its path's model cannot be decoded"

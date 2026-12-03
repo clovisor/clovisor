@@ -7,7 +7,8 @@
 
 // Command mockmodel is the integration tests' scripted model (milestones
 // 7.0, 7.1): it speaks enough of the OpenAI Chat Completions, Anthropic
-// Messages and Gemini APIs, streaming or not, for a coding agent to run
+// Messages and Gemini APIs, and Bedrock's invoke for Anthropic's models,
+// streaming or not, for a coding agent to run
 // one scripted turn. Its first answer calls the agent's shell tool with
 // -cmd, or the command a prompt asks for ("MOCK-RUN: <command>"); once a tool
 // result comes back, it answers -done. Every request is logged: path,
@@ -21,12 +22,16 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -65,7 +70,25 @@ func route(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(p, "/responses"):
 		responses(w, req)
 	case strings.HasSuffix(p, "/messages"):
-		anthropic(w, req)
+		stream, _ := req["stream"].(bool)
+		anthropic(w, req, str(req["model"]), stream, false)
+	case strings.Contains(p, "/model/") && (strings.HasSuffix(p, "/invoke") || strings.HasSuffix(p, "/invoke-with-response-stream")):
+		// Bedrock's invoke for Anthropic's models: the model in the path,
+		// the body Anthropic's without it.
+		id := p[strings.LastIndex(p, "/model/")+len("/model/"):]
+		id = id[:strings.IndexByte(id, '/')]
+		if m, err := url.PathUnescape(id); err == nil {
+			id = m
+		}
+		if req != nil {
+			req["model"] = id
+		}
+		anthropic(w, req, id, strings.HasSuffix(p, "-stream"), true)
+	case strings.HasSuffix(p, "/inference-profiles") || strings.HasSuffix(p, "/foundation-models"):
+		// Bedrock's control plane, which Claude Code asks: none listed.
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"inferenceProfileSummaries":[],"modelSummaries":[]}`)
+		logReq(r.Method+" "+p, req, "bedrock list")
 	case strings.Contains(p, ":generateContent") || strings.Contains(p, ":streamGenerateContent"):
 		gemini(w, r, req)
 	case strings.Contains(p, ":countTokens"):
@@ -333,7 +356,11 @@ func openai(w http.ResponseWriter, req map[string]any) {
 		"choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": finish}}, "usage": usage})
 }
 
-func anthropic(w http.ResponseWriter, req map[string]any) {
+// anthropic answers Anthropic's Messages API, or Bedrock's invoke of an
+// Anthropic model: a JSON body with Bedrock's token counts in its headers,
+// or the same events as AWS event-stream frames, each base64 in a chunk,
+// the last with Bedrock's invocation metrics.
+func anthropic(w http.ResponseWriter, req map[string]any, model string, stream, bedrock bool) {
 	name, args := "", map[string]any(nil)
 	if !answered(req) {
 		name, args = pickShell(req)
@@ -342,8 +369,14 @@ func anthropic(w http.ResponseWriter, req map[string]any) {
 	if name != "" {
 		what = "tool call " + name
 	}
-	logReq("/messages", req, what)
-	model := str(req["model"])
+	where := "/messages"
+	if bedrock {
+		where = "bedrock /model/" + model + "/invoke"
+		if stream {
+			where += "-with-response-stream"
+		}
+	}
+	logReq(where, req, what)
 	usage := map[string]any{"input_tokens": 10, "output_tokens": 5}
 	var block map[string]any
 	stop := "end_turn"
@@ -352,13 +385,20 @@ func anthropic(w http.ResponseWriter, req map[string]any) {
 	} else {
 		block = map[string]any{"type": "text", "text": *done}
 	}
-	if stream, _ := req["stream"].(bool); !stream {
+	if !stream {
 		w.Header().Set("Content-Type", "application/json")
+		if bedrock {
+			w.Header().Set("X-Amzn-Bedrock-Input-Token-Count", "10")
+			w.Header().Set("X-Amzn-Bedrock-Output-Token-Count", "5")
+		}
 		json.NewEncoder(w).Encode(map[string]any{"id": "msg_1", "type": "message", "role": "assistant", "model": model,
 			"content": []any{block}, "stop_reason": stop, "usage": usage})
 		return
 	}
 	send := sse(w)
+	if bedrock {
+		send = eventStream(w)
+	}
 	send("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1", "type": "message",
 		"role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "usage": usage}})
 	if name != "" {
@@ -375,7 +415,40 @@ func anthropic(w http.ResponseWriter, req map[string]any) {
 	}
 	send("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
 	send("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stop}, "usage": map[string]any{"output_tokens": 5}})
-	send("message_stop", map[string]any{"type": "message_stop"})
+	last := map[string]any{"type": "message_stop"}
+	if bedrock {
+		last["amazon-bedrock-invocationMetrics"] = map[string]any{"inputTokenCount": 10, "outputTokenCount": 5,
+			"invocationLatency": 1, "firstByteLatency": 1}
+	}
+	send("message_stop", last)
+}
+
+// eventStream sends Bedrock's streamed invoke: each event an AWS
+// event-stream frame (application/vnd.amazon.eventstream), a "chunk"
+// whose payload holds the event's JSON, base64.
+func eventStream(w http.ResponseWriter) func(event string, v any) {
+	w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+	fl, _ := w.(http.Flusher)
+	return func(_ string, v any) {
+		inner, _ := json.Marshal(v)
+		payload, _ := json.Marshal(map[string]string{"bytes": base64.StdEncoding.EncodeToString(inner)})
+		var h []byte
+		for _, kv := range [][2]string{{":event-type", "chunk"}, {":content-type", "application/json"}, {":message-type", "event"}} {
+			h = append(h, byte(len(kv[0])))
+			h = append(h, kv[0]...)
+			h = append(h, 7)
+			h = binary.BigEndian.AppendUint16(h, uint16(len(kv[1])))
+			h = append(h, kv[1]...)
+		}
+		b := binary.BigEndian.AppendUint32(nil, uint32(12+len(h)+len(payload)+4))
+		b = binary.BigEndian.AppendUint32(b, uint32(len(h)))
+		b = binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
+		b = append(append(b, h...), payload...)
+		w.Write(binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b)))
+		if fl != nil {
+			fl.Flush()
+		}
+	}
 }
 
 func gemini(w http.ResponseWriter, r *http.Request, req map[string]any) {
