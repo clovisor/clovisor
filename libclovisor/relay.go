@@ -303,15 +303,18 @@ type RelayEnvoyConfig struct {
 	ExtProcSocket, AdminSocket string
 	// UpstreamCA verifies TLS upstreams, as Envoy sees the file system.
 	UpstreamCA string
+	// Upstreams are the hosts relayed: Envoy routes to these authorities
+	// alone, each on its own scheme, whatever ext_proc sets.
+	Upstreams []RelayUpstream
 }
 
 // RelayBootstrap renders the relay's static Envoy bootstrap: one plain
 // HTTP listener, ext_proc deciding each request as on a node (bodies,
 // responses and held asks), and the dynamic forward proxy to the upstream
-// ext_proc routed it to.
+// ext_proc routed it to, for the configured upstreams only.
 func RelayBootstrap(c RelayEnvoyConfig) ([]byte, error) {
-	if !c.Listen.IsValid() || c.ExtProcSocket == "" || c.AdminSocket == "" || c.UpstreamCA == "" {
-		return nil, fmt.Errorf("the relay's Envoy needs a listen address, an ext_proc socket, an admin socket and an upstream CA")
+	if !c.Listen.IsValid() || c.ExtProcSocket == "" || c.AdminSocket == "" || c.UpstreamCA == "" || len(c.Upstreams) == 0 {
+		return nil, fmt.Errorf("the relay's Envoy needs a listen address, an ext_proc socket, an admin socket, an upstream CA and upstreams")
 	}
 	dns := obj{"name": "relay_dns", "dns_lookup_family": "V4_PREFERRED"}
 	extproc := obj{"name": "envoy.filters.http.ext_proc", "typed_config": typed(
@@ -340,6 +343,16 @@ func RelayBootstrap(c RelayEnvoyConfig) ([]byte, error) {
 			"route": obj{"cluster": cluster, "timeout": "0s"},
 		}
 	}
+	ups := append([]RelayUpstream(nil), c.Upstreams...)
+	sort.Slice(ups, func(i, j int) bool { return ups[i].Authority() < ups[j].Authority() })
+	vhosts := arr{}
+	for _, u := range ups {
+		r := route("http", "relay_plain")
+		if u.TLS {
+			r = route("https", "relay_tls")
+		}
+		vhosts = append(vhosts, obj{"name": u.String(), "domains": arr{u.Authority()}, "routes": arr{r}})
+	}
 	strip := append(append(arr{}, strSlice(ownHeaders)...), RelayHeader, relaySchemeHeader, "proxy-authorization", "x-forwarded-client-cert")
 	hcm := typed("type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager", obj{
 		"stat_prefix": "relay",
@@ -348,11 +361,12 @@ func RelayBootstrap(c RelayEnvoyConfig) ([]byte, error) {
 			// The signature, the routing header and Clovisor's own
 			// annotations stop here.
 			"request_headers_to_remove": strip,
-			"virtual_hosts": arr{obj{
-				"name": "relay", "domains": arr{"*"},
-				// Until ext_proc has routed a request, no route matches it.
-				"routes": arr{route("https", "relay_tls"), route("http", "relay_plain")},
-			}},
+			// A virtual host per upstream, by the authority ext_proc sets:
+			// the dynamic forward proxy dials whatever authority a request
+			// has, so Envoy itself routes to the configured upstreams only,
+			// each on its own scheme. Until ext_proc has routed a request,
+			// no route matches it; another authority gets Envoy's 404.
+			"virtual_hosts": vhosts,
 		},
 		"http_filters": arr{extproc,
 			obj{"name": "envoy.filters.http.dynamic_forward_proxy", "typed_config": typed(
@@ -458,8 +472,12 @@ func startRelay(opts *NodeAgentOptions, api *RunAPIServer, gw *ExtProcServer, ev
 	if ro.UpstreamCA == "" {
 		ro.UpstreamCA = DefaultRelayUpstreamCA
 	}
+	var ups []RelayUpstream
+	for _, u := range r.Upstreams {
+		ups = append(ups, u)
+	}
 	boot, err := RelayBootstrap(RelayEnvoyConfig{Listen: ro.Listen, ExtProcSocket: socket,
-		AdminSocket: filepath.Join(dir, "admin.sock"), UpstreamCA: ro.UpstreamCA})
+		AdminSocket: filepath.Join(dir, "admin.sock"), UpstreamCA: ro.UpstreamCA, Upstreams: ups})
 	if err == nil {
 		err = writeFileAtomic(filepath.Join(dir, "envoy.json"), boot, 0o600)
 	}

@@ -89,6 +89,58 @@ spec:
     - { port: sandbox }
     - { port: peer }
 ---
+# What the pod dials (Phase 8's relay gives it egress of its own): DNS,
+# Substrate's API, the other replicas (9444, 9445), and the relay's
+# upstreams. A
+# NetworkPolicy cannot name a host, so the upstreams are HTTPS outside
+# the cluster's private ranges, on 443; the relay's Envoy routes to the
+# -relay-upstreams alone. An upstream on another port, or in the cluster
+# (http://host), needs a policy of its own beside this one, naming its
+# addresses or pods and its port (docs/operator-guide.md §17).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: clovisor-egress
+  namespace: clovisor-system
+spec:
+  podSelector:
+    matchLabels:
+      app: clovisor
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: kube-system }
+      podSelector:
+        matchLabels: { k8s-app: kube-dns }
+    ports:
+    - { protocol: UDP, port: 53 }
+    - { protocol: TCP, port: 53 }
+  - to:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: ate-system }
+      podSelector:
+        matchLabels: { app: ate-api-server }
+    ports:
+    - { protocol: TCP, port: 443 }
+  # The other replicas: sandbox events on the sinks' port, the rest on
+  # the peer listener's (8.4).
+  - to:
+    - podSelector:
+        matchLabels: { app: clovisor }
+    ports:
+    - { protocol: TCP, port: 9444 }
+    - { protocol: TCP, port: 9445 }
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]
+    - ipBlock:
+        cidr: ::/0
+        except: ["fc00::/7", "fe80::/10", "::1/128"]
+    ports:
+    - { protocol: TCP, port: 443 }
+---
 # The replicas, for each other (milestone 8.4): its SRV records list the
 # ready ones, by pod name.
 apiVersion: v1

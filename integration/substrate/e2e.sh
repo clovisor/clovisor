@@ -328,6 +328,22 @@ ${K} -n "${NS}" create configmap clovisor-policy --from-file="${ROOT}/deploy/sub
 sed -e "s|\${CLOVISOR_IMAGE}|${CLOVISOR_IMAGE}|" -e "s|^\( *- -relay-upstreams=.*\)$|\1,${MODEL_URL},${MCP_URL}|" \
   -e "s|^\(  replicas:\) [0-9]*$|\1 ${REPLICAS}|" \
   "${ROOT}/deploy/substrate/clovisor.yaml" | ${K} apply -f - >/dev/null
+# The scripted model and MCP server are upstreams in the cluster: their
+# egress is allowed beside clovisor.yaml's, as an operator's would be.
+${K} apply -f - >/dev/null <<Y
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: clovisor-egress-e2e, namespace: ${NS} }
+spec:
+  podSelector: { matchLabels: { app: clovisor } }
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ${TARGET_NS} } }
+      podSelector: { matchLabels: { app: mockmodel } }
+    # The pods' port, by name: a NetworkPolicy sees the pod, not the Service.
+    ports: [{ protocol: TCP, port: http }]
+Y
 ${K} -n "${NS}" rollout restart statefulset/clovisor >/dev/null
 ${K} -n "${NS}" rollout status statefulset/clovisor --timeout=300s
 replicas_ready
@@ -947,6 +963,19 @@ else
   fail "the outsider pod did not start"
 fi
 ${K} -n default delete pod clovisor-outsider --ignore-not-found --wait=false >/dev/null 2>&1 || true
+
+# And the Clovisor pod reaches only what it needs (clovisor.yaml's egress
+# policy): the scripted model, an upstream, yes; another pod in the same
+# namespace, no.
+for t in mockmodel whoami; do
+  O=$(${K} -n "${NS}" exec clovisor-0 -c relay -- timeout 5 bash -c "exec 3<>/dev/tcp/${t}.${TARGET_NS}.svc.cluster.local/80 && echo open" 2>&1 || true)
+  case "${t}:${O}" in
+    mockmodel:open) pass "the Clovisor pod reaches the relay's upstream in the cluster" ;;
+    whoami:open) fail "the Clovisor pod reached ${t}, which no egress policy allows" ;;
+    whoami:*) pass "the Clovisor pod does not reach a pod its egress policy leaves out (whoami)" ;;
+    *) fail "the Clovisor pod did not reach mockmodel: ${O:0:200}" ;;
+  esac
+done
 
 log "result: ${PASSED} passed, ${FAILED} failed"
 [[ "${FAILED}" == 0 ]]

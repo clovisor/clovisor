@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -308,8 +309,16 @@ func TestRelay(t *testing.T) {
 }
 
 func TestRelayBootstrap(t *testing.T) {
+	var ups []RelayUpstream
+	for _, s := range []string{"api.anthropic.com", "https://llm.example:8443", "http://mockmodel.egress-target.svc.cluster.local"} {
+		u, err := ParseRelayUpstream(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ups = append(ups, u)
+	}
 	b, err := RelayBootstrap(RelayEnvoyConfig{Listen: netip.MustParseAddrPort("0.0.0.0:8080"),
-		ExtProcSocket: "/run/r/extproc.sock", AdminSocket: "/run/r/admin.sock", UpstreamCA: DefaultRelayUpstreamCA})
+		ExtProcSocket: "/run/r/extproc.sock", AdminSocket: "/run/r/admin.sock", UpstreamCA: DefaultRelayUpstreamCA, Upstreams: ups})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,8 +329,58 @@ func TestRelayBootstrap(t *testing.T) {
 			t.Errorf("bootstrap lacks %s", want)
 		}
 	}
+	// Envoy routes to the configured authorities alone, each on its own
+	// scheme: no virtual host takes any other.
+	var boot struct {
+		StaticResources struct {
+			Listeners []struct {
+				FilterChains []struct {
+					Filters []struct {
+						TypedConfig struct {
+							RouteConfig struct {
+								VirtualHosts []struct {
+									Domains []string
+									Routes  []struct {
+										Match struct {
+											Headers []struct {
+												StringMatch struct{ Exact string } `json:"string_match"`
+											}
+										}
+										Route struct{ Cluster string }
+									}
+								} `json:"virtual_hosts"`
+							} `json:"route_config"`
+						} `json:"typed_config"`
+					}
+				} `json:"filter_chains"`
+			}
+		} `json:"static_resources"`
+	}
+	if err := json.Unmarshal(b, &boot); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, vh := range boot.StaticResources.Listeners[0].FilterChains[0].Filters[0].TypedConfig.RouteConfig.VirtualHosts {
+		if len(vh.Domains) != 1 || len(vh.Routes) != 1 || len(vh.Routes[0].Match.Headers) != 1 {
+			t.Fatalf("virtual host %+v", vh)
+		}
+		r := vh.Routes[0]
+		got[vh.Domains[0]] = r.Match.Headers[0].StringMatch.Exact + " " + r.Route.Cluster
+	}
+	want := map[string]string{
+		"api.anthropic.com":                         "https relay_tls",
+		"llm.example:8443":                          "https relay_tls",
+		"mockmodel.egress-target.svc.cluster.local": "http relay_plain",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("virtual hosts %v, want %v", got, want)
+	}
 	if _, err := RelayBootstrap(RelayEnvoyConfig{}); err == nil {
 		t.Error("an empty config rendered")
+	}
+	if _, err := RelayBootstrap(RelayEnvoyConfig{Listen: netip.MustParseAddrPort("0.0.0.0:8080"),
+		ExtProcSocket: "/x", AdminSocket: "/y", UpstreamCA: "/z"}); err == nil {
+		t.Error("a config with no upstreams rendered")
 	}
 }
 

@@ -2015,7 +2015,7 @@ section is how to run them.
 
 | Piece | Manifest | Runs as | Needs |
 |---|---|---|---|
-| Clovisor | `deploy/substrate/clovisor.yaml`: StatefulSet (2 replicas, a volume each) with the node agent and the relay's Envoy (`envoyproxy/envoy:v1.39.5`), Service (9443 gateway, 9444 sinks, 80 relay), headless Service `clovisor-peers` (9445), NetworkPolicy (the relay from the gateway only) | uid 65532, no capabilities, read-only root | the gateway hook; a viewer grant in Substrate; the namespace label `ate.dev/api-access: "true"`; the `clovisor-relay-key` Secret |
+| Clovisor | `deploy/substrate/clovisor.yaml`: StatefulSet (2 replicas, a volume each) with the node agent and the relay's Envoy (`envoyproxy/envoy:v1.39.5`), Service (9443 gateway, 9444 sinks, 80 relay), headless Service `clovisor-peers` (9445), NetworkPolicies (the relay from the gateway only; the pod's egress to DNS, Substrate's API, its peers and HTTPS) | uid 65532, no capabilities, read-only root | the gateway hook; a viewer grant in Substrate; the namespace label `ate.dev/api-access: "true"`; the `clovisor-relay-key` Secret |
 | Sandbox sinks (optional) | `deploy/substrate/sandbox-audit.yaml`: DaemonSet on every node | root, no capabilities, `hostPID` | a derived worker image per audited pool |
 | Policy | ConfigMap `clovisor-policy` from a directory of profiles and ceilings | read-only mount | |
 
@@ -2170,7 +2170,38 @@ What it changes:
   apply to what goes through it. The relay, not the gateway, dials the
   model.
 - **Clovisor's pod makes egress of its own**, to the upstreams the relay
-  serves. Restrict it with an egress NetworkPolicy for your cluster.
+  serves. It is restricted twice:
+  - **The relay's Envoy** routes only to the `-relay-upstreams`, each by
+    its authority and scheme: a virtual host per upstream, so a request
+    ext_proc did not route to one of them gets Envoy's `404`, whatever
+    its `:authority`.
+  - **The `clovisor-egress` NetworkPolicy** in `clovisor.yaml` allows
+    DNS, Substrate's API (`ate-api-server`, 443), the other replicas
+    (9444 and 9445), and HTTPS on 443 outside the private ranges. A
+    NetworkPolicy cannot name a host, so the upstreams are not named
+    there. An upstream in the cluster, or on another port, needs a
+    policy of its own beside it, as the e2e's for the scripted model:
+
+    ```yaml
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata: { name: clovisor-egress-local-model, namespace: clovisor-system }
+    spec:
+      podSelector: { matchLabels: { app: clovisor } }
+      policyTypes: [Egress]
+      egress:
+      - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: models } }
+          podSelector: { matchLabels: { app: vllm } }
+        ports: [{ protocol: TCP, port: 8000 }]
+    ```
+
+    A NetworkPolicy's ports are the pods' own, not the Service's (the
+    scripted model's Service is on 80, its pods on 8080, named `http`).
+    With an egress proxy or a CNI that can name hosts (FQDN policies),
+    narrow the 443 rule to the upstreams' names. A CNI that does not
+    enforce NetworkPolicy enforces neither this nor the relay's ingress
+    policy.
 - **Clovisor is in the data path** of what goes through the relay: with
   the pod down, those calls fail, not only their decisions. It fails
   closed, as beside the gateway.

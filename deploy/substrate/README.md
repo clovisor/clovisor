@@ -8,7 +8,8 @@ against the Actor's profile, narrates its refusals, and keeps each
 Actor's timeline, across restarts of its pod.
 
 - `clovisor.yaml`: namespace, ServiceAccount, Services (and the
-  replicas' headless `clovisor-peers`), the relay's NetworkPolicy, and
+  replicas' headless `clovisor-peers`), the relay's NetworkPolicy and
+  the pod's egress one, and
   the StatefulSet, two replicas with a state volume each and the relay's
   Envoy beside the node agent (`${CLOVISOR_IMAGE}` is substituted when
   applied). The relay (8.1)

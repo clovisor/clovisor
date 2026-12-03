@@ -6,7 +6,7 @@ approvals), 6 (restart recovery and TLS visibility) and 7 (real agents,
 hardening, and Kubernetes with Agent Substrate) and 8 (Actors' traffic
 through Clovisor whole: the relay, body rules, MCP, replicas)
 implemented ·
-**Date:** 2026-11-14, revised 2026-11-30 · **Repo:** `clovisor` ·
+**Date:** 2026-11-14, revised 2026-12-01 · **Repo:** `clovisor` ·
 **Operating it:** [operator guide](operator-guide.md)
 
 > A design study on repointing Clovisor's architecture from Istio service-mesh
@@ -143,6 +143,12 @@ place:
 | 8.4 replicas: a StatefulSet; each Actor owned by one replica (rendezvous hashing over the ready replicas the headless Service lists); a replica that gets another's Actor, from the gateway, the relay or a sandbox sink, forwards the stream or events to the owner over mTLS. Moved runs end once two checks agree. Hashing in Substrate's gateway, as planned, is not possible. | [8.4 status](#84-status-2026-11-30) |
 | 8.5 tests and docs: the kind e2e runs all four coding agents through the relay, each in its own ActorTemplate, with its own MCP client: a content rule, a model list, budgets, held asks and MCP tool filtering, each refusal narrated in the agent's own output and recorded in its run. Relay forwarding between replicas exercised end to end. | [8.5 status](#85-status-2026-11-30) |
 | Gemini through the relay: a model list reads the model in a Gemini-style path (`…/models/<model>:<method>`, Gemini API and Vertex AI); budgets read `usageMetadata` and `modelVersion`, streamed as events or as one JSON array. | [8.5 status](#85-status-2026-11-30) |
+
+### 2026-12-01 — the relay's egress
+
+| Change | Where |
+|---|---|
+| The Clovisor pod's own egress restricted twice: the relay's Envoy has a virtual host per configured upstream, so it routes to those authorities alone, each on its scheme; and a `clovisor-egress` NetworkPolicy allows DNS, Substrate's API, the other replicas (9444, 9445) and HTTPS on 443 outside private ranges. In-cluster upstreams need a policy of their own. | [The relay's egress](#the-relays-egress-2026-12-01) |
 
 ---
 
@@ -6058,8 +6064,8 @@ Still to do:
   upstreams;
 - 8.3: remote MCP through the relay;
 - 8.4: replicas, with the key shared;
-- egress from Clovisor's pod, which the relay now makes, is not
-  restricted by `clovisor.yaml`.
+- ~~egress from Clovisor's pod, which the relay now makes, is not
+  restricted by `clovisor.yaml`~~ ([2026-12-01](#the-relays-egress-2026-12-01)).
 
 #### 8.2 status (2026-11-30)
 
@@ -6317,7 +6323,51 @@ Seen on the way:
 
 Still to do (from 8.4, and):
 - Bedrock's model, in its path in another shape, is not read;
-- the weekly substrate CI has not yet run on Phase 8.
+- ~~the weekly substrate CI has not yet run on Phase 8~~: run
+  46770348212, at d640881, on GitHub's x86_64 runner: 149 of 149.
+
+#### The relay's egress (2026-12-01)
+
+8.1 left the relay's own egress open: its Envoy's dynamic forward proxy
+dials whatever authority a request carries, and only `ext_proc` kept it
+to the configured upstreams. Nothing restricted the pod's traffic.
+
+Implemented:
+- **Envoy routes to the upstreams alone.** The relay's bootstrap has a
+  virtual host per `-relay-upstreams` entry, its domain the upstream's
+  authority, its one route the upstream's scheme and cluster. A request
+  `ext_proc` did not route to one of them matches no virtual host and
+  gets Envoy's `404`, whatever authority it carries. A bootstrap with no
+  upstreams is refused.
+- **`clovisor-egress`,** a NetworkPolicy in `clovisor.yaml`: DNS to
+  kube-dns, Substrate's API (`ate-api-server`, 443), the other replicas
+  (9444 for sandbox events, 9445 for the rest), and TCP 443 outside the
+  private, CGNAT, link-local and loopback ranges. A NetworkPolicy cannot
+  name a host, so the 443 rule is as narrow as it gets without an FQDN
+  policy; the Envoy layer names the hosts. An upstream in the cluster or
+  on another port needs a policy of its own; the e2e adds one for the
+  scripted model.
+
+Tests:
+- `TestRelayBootstrap`: each upstream's virtual host, its authority (the
+  port only when not the scheme's default) and scheme; no catch-all; no
+  upstreams refused.
+- Envoy 1.39.5 on the rendered bootstrap, with a fake `ext_proc` setting
+  the authority: the configured upstream answered (`200`, its name in
+  any case); another host, another port, or the name without its port
+  got `404`.
+- `make substrate-e2e` on kind (arm64), Claude Code: 81 of 81. New: the
+  Clovisor pod reaches the scripted model, and does not reach `whoami`,
+  which no policy allows. Forwarded between replicas under the policy:
+  2 gateway requests, 21 relay requests and 25 sandbox events.
+
+Found on the way:
+- **A NetworkPolicy's ports are the pod's.** The e2e's policy first named
+  the scripted model's Service port (80), not its pods' (8080): the
+  relay timed out. It names the pods' port, `http`.
+- **Replicas forward sandbox events on 9444,** the sinks' port, not the
+  peer listener's. With 9445 alone, the sandbox's events were recorded on
+  the replica that got them, not the owner, and its timeline lacked them.
 
 ---
 
