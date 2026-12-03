@@ -6,7 +6,7 @@ approvals), 6 (restart recovery and TLS visibility) and 7 (real agents,
 hardening, and Kubernetes with Agent Substrate) and 8 (Actors' traffic
 through Clovisor whole: the relay, body rules, MCP, replicas)
 implemented ·
-**Date:** 2026-11-14, revised 2026-12-01 · **Repo:** `clovisor` ·
+**Date:** 2026-11-14, revised 2026-12-03 · **Repo:** `clovisor` ·
 **Operating it:** [operator guide](operator-guide.md)
 
 > A design study on repointing Clovisor's architecture from Istio service-mesh
@@ -6360,6 +6360,9 @@ Tests:
   Clovisor pod reaches the scripted model, and does not reach `whoami`,
   which no policy allows. Forwarded between replicas under the policy:
   2 gateway requests, 21 relay requests and 25 sandbox events.
+- The weekly substrate CI on GitHub's x86_64 runner, all four agents
+  (run 47076228895, at bb1fc16): 151 of 151, the two new checks among
+  them.
 
 Found on the way:
 - **A NetworkPolicy's ports are the pod's.** The e2e's policy first named
